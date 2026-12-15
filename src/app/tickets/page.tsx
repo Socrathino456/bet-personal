@@ -30,6 +30,7 @@ import type { EvaluatedSelection, GeneratedTicket } from "@/types/betting";
 export default function TicketsPage() {
   const {
     hydrated,
+    nowMs,
     settings,
     activeBalance,
     budget,
@@ -56,7 +57,10 @@ export default function TicketsPage() {
         activeBalance,
         settings.riskProfile,
         dailyStatus.stakedToday,
-        { includeReferenceOdds: settings.includeReferenceOdds }
+        {
+          includeReferenceOdds: settings.includeReferenceOdds,
+          nowMs: nowMs > 0 ? nowMs : undefined,
+        }
       ),
     [
       marketData.matches,
@@ -64,6 +68,7 @@ export default function TicketsPage() {
       settings.riskProfile,
       dailyStatus.stakedToday,
       settings.includeReferenceOdds,
+      nowMs,
     ]
   );
 
@@ -72,9 +77,10 @@ export default function TicketsPage() {
       marketData.matches
         .filter(
           (m) =>
-            m.onDemandAnalyzed ||
-            (m.sport !== "other" &&
-              (settings.includeReferenceOdds ? m.hasOdds : m.oddsSource === "betano"))
+            m.isPreMatch &&
+            (m.onDemandAnalyzed ||
+              (m.sport !== "other" &&
+                (settings.includeReferenceOdds ? m.hasOdds : m.oddsSource === "betano")))
         )
         .flatMap((m) => m.selections)
         .sort((a, b) => {
@@ -177,11 +183,17 @@ export default function TicketsPage() {
       <section className="flex items-end justify-between">
         <div>
           <p className="text-xs font-medium tracking-wide text-[#838D9E] uppercase">
-            Fútbol #1 · NBA #2 · {budget.riskConfig.label}
+            Solo pre-partido (&gt;5 min) · {budget.riskConfig.label}
           </p>
           <h1 className="mt-0.5 text-xl font-semibold tracking-tight text-[#F3F5F7]">
             Tickets del Día
           </h1>
+          {marketData.updatedAt && (
+            <p className="mt-0.5 font-num text-[10.5px] text-[#7E899B]">
+              Act. {formatLocalTime(marketData.updatedAt, settings.timezone)}
+              {marketData.diagnostics.windowExtended24h ? " · Ventana 24h activa" : ""}
+            </p>
+          )}
         </div>
         <div className="text-right">
           <span className="block text-[10px] text-[#7E899B]">Tope diario restante</span>
@@ -195,7 +207,7 @@ export default function TicketsPage() {
       <section className="surface-card rounded-2xl p-3 space-y-2">
         <div className="flex items-center justify-between gap-2">
           <span className="text-[11px] font-medium text-[#9BA4B2]">
-            Fuente de cuotas ({generation.betanoMatchCount} Betano · {generation.referenceMatchCount} Ref.)
+            Próximos elegibles ({generation.betanoMatchCount} Betano · {generation.referenceMatchCount} Ref.)
           </span>
         </div>
         <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-[#0B0F15] p-1 ring-1 ring-[#1C232E]">

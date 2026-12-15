@@ -32,6 +32,7 @@ const QUICK_AMOUNTS = [200, 500, 1000, 2500];
 export default function DashboardPage() {
   const {
     hydrated,
+    nowMs,
     settings,
     activeBalance,
     budget,
@@ -50,15 +51,29 @@ export default function DashboardPage() {
   const [stopWinDraft, setStopWinDraft] = useState<string>(String(settings.stopWinPct));
 
   const balanceInput = balanceDraft ?? String(activeBalance);
+  const effectiveNowMs = nowMs > 0 ? nowMs : undefined;
 
   const playableOddsCount = useMemo(
-    () => marketData.matches.filter((m) => m.hasOdds).length,
+    () => marketData.matches.filter((m) => m.isPreMatch && m.hasOdds).length,
     [marketData.matches]
   );
 
+  const valueBetsCount = useMemo(
+    () =>
+      getAllValueBets(marketData.matches, settings.includeReferenceOdds, effectiveNowMs)
+        .length,
+    [marketData.matches, settings.includeReferenceOdds, effectiveNowMs]
+  );
+
   const topOpportunities = useMemo(
-    () => getTopOpportunities(marketData.matches, settings.includeReferenceOdds, 3),
-    [marketData.matches, settings.includeReferenceOdds]
+    () =>
+      getTopOpportunities(
+        marketData.matches,
+        settings.includeReferenceOdds,
+        3,
+        effectiveNowMs
+      ),
+    [marketData.matches, settings.includeReferenceOdds, effectiveNowMs]
   );
 
   const handleBalanceSubmit = (e: React.FormEvent) => {
@@ -422,9 +437,9 @@ export default function DashboardPage() {
           href="/matches"
           className="surface-card rounded-2xl p-3 transition-colors hover:border-[#2C3647]"
         >
-          <span className="block text-[11px] text-[#838D9E]">Partidos PET</span>
+          <span className="block text-[11px] text-[#838D9E]">Próximos PET</span>
           <span className="mt-1 block font-num text-xl font-bold text-[#F3F5F7]">
-            {marketData.loading ? "…" : marketData.matches.length}
+            {marketData.loading ? "…" : marketData.diagnostics.upcomingPreMatchCount}
           </span>
           <span className="mt-0.5 block text-[10px] text-[#6E798B]">
             {marketData.diagnostics.windowExtended24h ? "Próx. 24h" : "Hoy Perú"}
@@ -450,9 +465,7 @@ export default function DashboardPage() {
         >
           <span className="block text-[11px] text-[#838D9E]">Value EV+</span>
           <span className="mt-1 block font-num text-xl font-bold text-emerald-400">
-            {marketData.loading
-              ? "…"
-              : getAllValueBets(marketData.matches, settings.includeReferenceOdds).length}
+            {marketData.loading ? "…" : valueBetsCount}
           </span>
           <span className="mt-0.5 block text-[10px] text-[#6E798B]">Detectadas</span>
         </Link>

@@ -122,6 +122,7 @@ export default function MatchesPage() {
   } = useBetStore();
 
   const [query, setQuery] = useState("");
+  const [timeTab, setTimeTab] = useState<"upcoming" | "live_finished">("upcoming");
   const [sportFilter, setSportFilter] = useState<"all" | SportType>("all");
   const [leagueFilter, setLeagueFilter] = useState<string>("all");
   const [onlyBetano, setOnlyBetano] = useState(false);
@@ -131,14 +132,27 @@ export default function MatchesPage() {
   const [expandedMatchIds, setExpandedMatchIds] = useState<Record<string, boolean>>({});
   const [matchCategoryTab, setMatchCategoryTab] = useState<Record<string, MarketCategory>>({});
 
-  const otherSportCount = useMemo(
-    () => marketData.matches.filter((m) => m.sport === "other").length,
+  const upcomingMatches = useMemo(
+    () => marketData.matches.filter((m) => m.isPreMatch),
     [marketData.matches]
+  );
+
+  const liveOrFinishedMatches = useMemo(
+    () => marketData.matches.filter((m) => !m.isPreMatch),
+    [marketData.matches]
+  );
+
+  const activeTimeMatches =
+    timeTab === "upcoming" ? upcomingMatches : liveOrFinishedMatches;
+
+  const otherSportCount = useMemo(
+    () => activeTimeMatches.filter((m) => m.sport === "other").length,
+    [activeTimeMatches]
   );
 
   const leagues = useMemo(() => {
     const set = new Set<string>();
-    marketData.matches.forEach((m) => {
+    activeTimeMatches.forEach((m) => {
       if (sportFilter === "all") {
         if (m.sport !== "other") set.add(m.league);
       } else if (m.sport === sportFilter) {
@@ -146,11 +160,11 @@ export default function MatchesPage() {
       }
     });
     return Array.from(set);
-  }, [marketData.matches, sportFilter]);
+  }, [activeTimeMatches, sportFilter]);
 
   const filteredMatches = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return marketData.matches.filter((match) => {
+    return activeTimeMatches.filter((match) => {
       if (sportFilter !== "all" && match.sport !== sportFilter) return false;
       if (leagueFilter !== "all" && match.league !== leagueFilter) return false;
       if (onlyBetano && match.oddsSource !== "betano") return false;
@@ -164,7 +178,7 @@ export default function MatchesPage() {
       return true;
     });
   }, [
-    marketData.matches,
+    activeTimeMatches,
     query,
     sportFilter,
     leagueFilter,
@@ -230,13 +244,69 @@ export default function MatchesPage() {
             Escáner · {formatLocalDateHeader(marketData.dateKey)} (PET)
           </p>
           <h1 className="mt-0.5 text-xl font-semibold tracking-tight text-[#F3F5F7]">
-            Partidos de Hoy
+            {timeTab === "upcoming" ? "Partidos Próximos" : "En vivo / Finalizados"}
           </h1>
         </div>
         <span className="font-num text-xs text-[#8E98A8]">
-          {filteredMatches.length} de {marketData.matches.length}
+          {filteredMatches.length} de {activeTimeMatches.length}
         </span>
       </section>
+
+      {/* Pre-Match vs Live/Finished Segmented Filter */}
+      <section
+        role="tablist"
+        aria-label="Estado de los partidos"
+        className="grid grid-cols-2 gap-1.5 rounded-xl bg-[#0D1118] p-1 ring-1 ring-[#1D2430]"
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected={timeTab === "upcoming"}
+          id="tab-upcoming-prematch"
+          onClick={() => {
+            setTimeTab("upcoming");
+            setLeagueFilter("all");
+          }}
+          className={`flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition-colors ${
+            timeTab === "upcoming"
+              ? "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40"
+              : "text-[#838D9E] hover:text-[#D1D7E0]"
+          }`}
+        >
+          <span>Próximos (Pre-partido)</span>
+          <span className="rounded bg-[#090C11]/70 px-1.5 py-0.2 font-num text-[10px]">
+            {upcomingMatches.length}
+          </span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={timeTab === "live_finished"}
+          id="tab-live-finished"
+          onClick={() => {
+            setTimeTab("live_finished");
+            setLeagueFilter("all");
+            setOnlyDroppingOdds(false);
+          }}
+          className={`flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition-colors ${
+            timeTab === "live_finished"
+              ? "bg-[#1D2431] text-[#F3F5F7] ring-1 ring-[#2D384B]"
+              : "text-[#838D9E] hover:text-[#D1D7E0]"
+          }`}
+        >
+          <span>En vivo / Finalizados</span>
+          <span className="rounded bg-[#090C11]/70 px-1.5 py-0.2 font-num text-[10px]">
+            {liveOrFinishedMatches.length}
+          </span>
+        </button>
+      </section>
+
+      {timeTab === "live_finished" && (
+        <div className="rounded-xl border border-[#242C3A] bg-[#10151E] px-3 py-2 text-[11px] text-[#9BA4B2]">
+          Partidos ya iniciados, a menos de 5 min de comenzar o finalizados. Se excluyen
+          automáticamente de <strong className="text-[#D4DCE7]">Tickets del Día</strong>.
+        </div>
+      )}
 
       {/* Compact Auto-Refresh Controls + Last Updated PET + Manual Cooldown Button */}
       <section
@@ -248,13 +318,17 @@ export default function MatchesPage() {
             type="button"
             id="matches-manual-refresh-btn"
             onClick={() => void refreshMarketData({ isManual: true })}
-            disabled={marketData.loading || manualCooldownRemainingSec > 0 || !isOnline}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-[#171E2A] px-2.5 py-1 text-[11px] font-semibold text-[#E2E7EF] ring-1 ring-[#263143] transition-colors hover:bg-[#1E2736] disabled:opacity-55"
+            disabled={marketData.loading || !isOnline}
+            className={`inline-flex items-center gap-1.5 rounded-lg bg-[#171E2A] px-2.5 py-1 text-[11px] font-semibold ring-1 ring-[#263143] transition-colors hover:bg-[#1E2736] disabled:opacity-55 ${
+              manualCooldownRemainingSec > 0 ? "text-[#8E98A8]" : "text-[#E2E7EF]"
+            }`}
           >
             <RefreshCw
               className={`h-3 w-3 ${marketData.loading ? "animate-spin text-emerald-400" : "text-emerald-400"}`}
             />
-            {manualCooldownRemainingSec > 0 ? (
+            {marketData.loading ? (
+              <span>Actualizando...</span>
+            ) : manualCooldownRemainingSec > 0 ? (
               <span className="font-num">{formatCooldownClock(manualCooldownRemainingSec)}</span>
             ) : (
               <span>Actualizar</span>
@@ -345,7 +419,7 @@ export default function MatchesPage() {
             <span className="font-num">
               {marketData.loading
                 ? "Sincronizando cartelera (America/Lima)..."
-                : `${marketData.matches.length} partidos (PET) · ${diag.betanoCount} Betano / ${diag.referenceCount} Ref.`}
+                : `${diag.upcomingPreMatchCount} próximos (PET) · ${diag.betanoCount} Betano / ${diag.referenceCount} Ref.${diag.liveOrFinishedCount > 0 ? ` · ${diag.liveOrFinishedCount} en vivo/fin.` : ""}`}
             </span>
           </div>
 
@@ -632,7 +706,21 @@ export default function MatchesPage() {
                               <span>{formatLocalTime(match.commenceTime, settings.timezone)}</span>
                             </div>
 
-                            {match.oddsSource === "betano" ? (
+                            {!match.isPreMatch ? (
+                              <span
+                                className={`inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-semibold ring-1 ${
+                                  match.status === "live"
+                                    ? "bg-red-500/18 text-red-300 ring-red-500/40"
+                                    : "bg-[#1C2330] text-[#9BA4B2] ring-[#2B3548]"
+                                }`}
+                              >
+                                {match.status === "live"
+                                  ? `En vivo${match.rawStatusCode && match.rawStatusCode !== "LIVE" ? ` · ${match.rawStatusCode}` : ""}`
+                                  : match.status === "finished"
+                                    ? `Finalizado${match.rawStatusCode && match.rawStatusCode !== "FT" ? ` · ${match.rawStatusCode}` : ""}`
+                                    : "Cierre <5m"}
+                              </span>
+                            ) : match.oddsSource === "betano" ? (
                               <span className="inline-flex items-center rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300 ring-1 ring-emerald-500/35">
                                 {match.bookmakerLabel.includes("Manual") ? "Betano (Manual)" : "Betano"}
                               </span>
@@ -972,14 +1060,17 @@ export default function MatchesPage() {
                                     <div className="grid grid-cols-2 gap-2 pt-0.5">
                                       <button
                                         type="button"
+                                        disabled={!match.isPreMatch}
                                         onClick={() => toggleSlipSelection(sel)}
-                                        className={`flex items-center justify-center gap-1 rounded-lg py-1.5 text-[11px] font-semibold transition-colors ${
+                                        className={`flex items-center justify-center gap-1 rounded-lg py-1.5 text-[11px] font-semibold transition-colors disabled:opacity-40 ${
                                           inSlip
                                             ? "bg-amber-400 text-[#090B0E]"
                                             : "bg-[#18202D] text-[#D4DCE7] hover:bg-[#212C3D]"
                                         }`}
                                       >
-                                        {inSlip ? (
+                                        {!match.isPreMatch ? (
+                                          <span>Cerrado pre-partido</span>
+                                        ) : inSlip ? (
                                           <>
                                             <Check className="h-3.5 w-3.5" strokeWidth={2.6} />
                                             En combinada

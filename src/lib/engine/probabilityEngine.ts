@@ -4,6 +4,7 @@ import {
   getMarketCategory,
   getPeruDayLabel,
   getSportPriorityRank,
+  isMatchUpcomingPreMatch,
   normalizeTeamName,
 } from "@/lib/formatters";
 import type {
@@ -1046,8 +1047,11 @@ export function evaluateMatchMarkets(
   timeZone: string = DEFAULT_TIMEZONE,
   customOddsOverrides: Record<string, number> = {},
   onDemandAnalysis?: MatchAnalyzeApiResponse,
-  oddsMovements: Record<string, OddsMovement> = {}
+  oddsMovements: Record<string, OddsMovement> = {},
+  nowMs?: number
 ): MatchWithAnalysis {
+  const effectiveNowMs = nowMs ?? Date.now();
+  const isPreMatch = isMatchUpcomingPreMatch(match, effectiveNowMs);
   const dayLabel =
     match.dayLabel ??
     (todayKeyLima ? getPeruDayLabel(match.commenceTime, todayKeyLima, timeZone) : "Hoy");
@@ -1230,6 +1234,7 @@ export function evaluateMatchMarkets(
   return {
     ...match,
     dayLabel,
+    isPreMatch,
     availableOnBetano: effectiveOddsSource === "betano",
     oddsSource: effectiveOddsSource,
     bookmakerLabel: effectiveBookLabel,
@@ -1249,13 +1254,16 @@ export function evaluateMatchMarkets(
 function buildSynthesizedMatchFromOdds(
   entry: BetanoOddsEntry,
   todayKeyLima?: string,
-  timeZone: string = DEFAULT_TIMEZONE
+  timeZone: string = DEFAULT_TIMEZONE,
+  nowMs?: number
 ): MatchItem {
+  const effectiveNowMs = nowMs ?? Date.now();
   const sport: SportType = entry.sport ?? "football";
-  const commenceTime = entry.commenceTime ?? new Date().toISOString();
+  const commenceTime = entry.commenceTime ?? new Date(effectiveNowMs).toISOString();
   const dayLabel = todayKeyLima
     ? getPeruDayLabel(commenceTime, todayKeyLima, timeZone)
     : "Hoy";
+  const alreadyStarted = new Date(commenceTime).getTime() <= effectiveNowMs;
 
   return {
     id: entry.matchId,
@@ -1270,7 +1278,8 @@ function buildSynthesizedMatchFromOdds(
     homeTeam: entry.homeTeam,
     awayTeam: entry.awayTeam,
     commenceTime,
-    status: new Date(commenceTime).getTime() <= Date.now() ? "live" : "scheduled",
+    status: alreadyStarted ? "live" : "scheduled",
+    rawStatusCode: alreadyStarted ? "LIVE" : "NS",
     statsSource: "no_vig_market",
     dayLabel,
     stats: {
@@ -1312,8 +1321,10 @@ export function analyzeMatchesWithOdds(
   timeZone: string = DEFAULT_TIMEZONE,
   customOddsOverrides: Record<string, number> = {},
   onDemandAnalyses: Record<string, MatchAnalyzeApiResponse> = {},
-  oddsMovements: Record<string, OddsMovement> = {}
+  oddsMovements: Record<string, OddsMovement> = {},
+  nowMs?: number
 ): MatchWithAnalysis[] {
+  const effectiveNowMs = nowMs ?? Date.now();
   const uniqueEntriesMap = new Map<string, BetanoOddsEntry>();
   const sourceList =
     oddsEntries && oddsEntries.length > 0 ? oddsEntries : Object.values(oddsByMatch);
@@ -1355,7 +1366,8 @@ export function analyzeMatchesWithOdds(
       timeZone,
       customOddsOverrides,
       onDemandAnalyses[match.id],
-      oddsMovements
+      oddsMovements,
+      effectiveNowMs
     );
   });
 
@@ -1376,7 +1388,12 @@ export function analyzeMatchesWithOdds(
     );
     if (alreadyExists) continue;
 
-    const syntheticMatch = buildSynthesizedMatchFromOdds(entry, todayKeyLima, timeZone);
+    const syntheticMatch = buildSynthesizedMatchFromOdds(
+      entry,
+      todayKeyLima,
+      timeZone,
+      effectiveNowMs
+    );
     synthesizedFromOdds.push(
       evaluateMatchMarkets(
         syntheticMatch,
@@ -1385,7 +1402,8 @@ export function analyzeMatchesWithOdds(
         timeZone,
         customOddsOverrides,
         onDemandAnalyses[syntheticMatch.id],
-        oddsMovements
+        oddsMovements,
+        effectiveNowMs
       )
     );
   }
@@ -1412,11 +1430,15 @@ export function analyzeMatchesWithOdds(
 
 export function getAllValueBets(
   analyzedMatches: MatchWithAnalysis[],
-  includeReferenceOdds = true
+  includeReferenceOdds = true,
+  nowMs?: number
 ): EvaluatedSelection[] {
+  const effectiveNowMs = nowMs ?? Date.now();
   return analyzedMatches
     .filter(
       (m) =>
+        m.isPreMatch &&
+        isMatchUpcomingPreMatch(m, effectiveNowMs) &&
         m.sport !== "other" &&
         (includeReferenceOdds ? m.hasOdds : m.oddsSource === "betano")
     )
@@ -1432,9 +1454,11 @@ export function getAllValueBets(
 export function getTopOpportunities(
   analyzedMatches: MatchWithAnalysis[],
   includeReferenceOdds = true,
-  limit = 3
+  limit = 3,
+  nowMs?: number
 ): { selections: EvaluatedSelection[]; isFallbackHighProb: boolean } {
-  const evPicks = getAllValueBets(analyzedMatches, includeReferenceOdds);
+  const effectiveNowMs = nowMs ?? Date.now();
+  const evPicks = getAllValueBets(analyzedMatches, includeReferenceOdds, effectiveNowMs);
   if (evPicks.length > 0) {
     const unique: EvaluatedSelection[] = [];
     const usedMatches = new Set<string>();
@@ -1450,6 +1474,8 @@ export function getTopOpportunities(
   const allPicks = analyzedMatches
     .filter(
       (m) =>
+        m.isPreMatch &&
+        isMatchUpcomingPreMatch(m, effectiveNowMs) &&
         m.sport !== "other" &&
         (includeReferenceOdds ? m.hasOdds : m.oddsSource === "betano")
     )

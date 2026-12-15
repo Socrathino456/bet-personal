@@ -16,7 +16,11 @@ import {
   roundMoney,
   type BankrollBudgetMetrics,
 } from "@/lib/engine/ticketBuilder";
-import { DEFAULT_TIMEZONE, getDateKeyInTimezone } from "@/lib/formatters";
+import {
+  DEFAULT_TIMEZONE,
+  formatLocalTime,
+  getDateKeyInTimezone,
+} from "@/lib/formatters";
 import {
   loadRefreshPreference,
   LOW_QUOTA_THRESHOLD,
@@ -82,6 +86,8 @@ interface DailyStatusSummary {
 }
 
 export interface MarketDiagnosticsSummary {
+  upcomingPreMatchCount: number;
+  liveOrFinishedCount: number;
   betanoCount: number;
   referenceCount: number;
   withoutOddsCount: number;
@@ -116,6 +122,7 @@ interface MarketDataState {
 
 interface BetStoreContextValue {
   hydrated: boolean;
+  nowMs: number;
   settings: BankrollSettings;
   activeBalance: number;
   activeInitialBalance: number;
@@ -187,6 +194,8 @@ function loadPersistedState(): PersistedState {
 }
 
 const EMPTY_DIAGNOSTICS: MarketDiagnosticsSummary = {
+  upcomingPreMatchCount: 0,
+  liveOrFinishedCount: 0,
   betanoCount: 0,
   referenceCount: 0,
   withoutOddsCount: 0,
@@ -206,6 +215,7 @@ function formatCooldownToast(seconds: number): string {
 
 export function BetStoreProvider({ children }: { children: React.ReactNode }) {
   const [hydrated, setHydrated] = useState(false);
+  const [nowMs, setNowMs] = useState<number>(0);
   const [state, setState] = useState<PersistedState>(DEFAULT_PERSISTED);
   const [slipSelectionIds, setSlipSelectionIds] = useState<string[]>([]);
   const [onDemandAnalyses, setOnDemandAnalyses] = useState<
@@ -223,6 +233,7 @@ export function BetStoreProvider({ children }: { children: React.ReactNode }) {
   const [clientTodayKey, setClientTodayKey] = useState<string>("");
 
   const lastFetchTimeMsRef = useRef<number>(0);
+  const lastManualRefreshMsRef = useRef<number>(0);
   const isFetchingRef = useRef<boolean>(false);
 
   const [rawMarket, setRawMarket] = useState<RawMarketPayload>({
@@ -251,8 +262,10 @@ export function BetStoreProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     const stored = loadPersistedState();
     const tz = stored.settings.timezone || DEFAULT_TIMEZONE;
-    const today = getDateKeyInTimezone(new Date(), tz);
+    const now = Date.now();
+    const today = getDateKeyInTimezone(new Date(now), tz);
     setState(stored);
+    setNowMs(now);
     setClientTodayKey(today);
     setAutoRefreshMinutesState(loadRefreshPreference());
     if (typeof navigator !== "undefined") {
@@ -260,6 +273,33 @@ export function BetStoreProvider({ children }: { children: React.ReactNode }) {
     }
     setHydrated(true);
   }, []);
+
+  // Lightweight 60-second client ticker (ZERO API calls) to immediately purge matches
+  // that just started or entered the <=5 min cutoff and recalculate Tickets del Día live
+  useEffect(() => {
+    if (!hydrated) return;
+    const tz = state.settings.timezone || DEFAULT_TIMEZONE;
+
+    const tickClock = () => {
+      const currentMs = Date.now();
+      setNowMs(currentMs);
+      const nextToday = getDateKeyInTimezone(new Date(currentMs), tz);
+      setClientTodayKey((prev) => (prev === nextToday ? prev : nextToday));
+    };
+
+    const intervalId = window.setInterval(tickClock, 60_000);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") {
+        tickClock();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisible);
+
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [hydrated, state.settings.timezone]);
 
   // Persist user bankroll, history, and manual odds (isolated from refresh-pref and daily snapshots)
   useEffect(() => {
@@ -317,14 +357,16 @@ export function BetStoreProvider({ children }: { children: React.ReactNode }) {
 
       if (isFetchingRef.current) return;
 
-      // Enforce 3-minute cooldown on manual button taps to prevent accidental credit burn
-      if (isManual && lastFetchTimeMsRef.current > 0) {
-        const elapsed = Date.now() - lastFetchTimeMsRef.current;
+      // Enforce 3-minute cooldown ONLY between manual refreshes (so the first tap on ↻ always works)
+      if (isManual && lastManualRefreshMsRef.current > 0) {
+        const elapsed = Date.now() - lastManualRefreshMsRef.current;
         if (elapsed < MANUAL_REFRESH_COOLDOWN_MS) {
           const remainingSec = Math.ceil((MANUAL_REFRESH_COOLDOWN_MS - elapsed) / 1000);
-          setManualCooldownUntil(lastFetchTimeMsRef.current + MANUAL_REFRESH_COOLDOWN_MS);
+          setManualCooldownUntil(lastManualRefreshMsRef.current + MANUAL_REFRESH_COOLDOWN_MS);
+          // Even during cooldown, refresh the local clock to clean any newly started matches immediately
+          setNowMs(Date.now());
           showToast(
-            `Espera ${formatCooldownToast(remainingSec)} para actualizar manualmente`
+            `Tickets filtrados al minuto · Espera ${formatCooldownToast(remainingSec)} para consultar API`
           );
           return;
         }
@@ -335,7 +377,19 @@ export function BetStoreProvider({ children }: { children: React.ReactNode }) {
       setRawMarket((prev) => ({ ...prev, loading: true, error: null }));
 
       try {
-        const matchesRes = await fetch(`/api/matches?tz=${encodeURIComponent(tz)}`);
+        const cacheBust = Date.now();
+        const fetchInit: RequestInit | undefined = isManual
+          ? { cache: "no-store" }
+          : undefined;
+
+        const matchesUrl = new URL("/api/matches", window.location.origin);
+        matchesUrl.searchParams.set("tz", tz);
+        if (isManual) {
+          matchesUrl.searchParams.set("force", "1");
+          matchesUrl.searchParams.set("_t", String(cacheBust));
+        }
+
+        const matchesRes = await fetch(matchesUrl.toString(), fetchInit);
         if (!matchesRes.ok) {
           throw new Error("No se pudo sincronizar los partidos del día.");
         }
@@ -354,20 +408,26 @@ export function BetStoreProvider({ children }: { children: React.ReactNode }) {
         if (uniqueFootballLeagues.length > 0) {
           oddsUrl.searchParams.set("leagues", uniqueFootballLeagues.join(","));
         }
+        if (isManual) {
+          oddsUrl.searchParams.set("force", "1");
+          oddsUrl.searchParams.set("_t", String(cacheBust));
+        }
 
-        const oddsRes = await fetch(oddsUrl.toString());
+        const oddsRes = await fetch(oddsUrl.toString(), fetchInit);
         if (!oddsRes.ok) {
           throw new Error("No se pudieron sincronizar las cuotas del mercado.");
         }
         const oddsJson = (await oddsRes.json()) as OddsApiResponse;
 
-        const nowMs = Date.now();
-        const nowIso = new Date(nowMs).toISOString();
-        lastFetchTimeMsRef.current = nowMs;
+        const fetchNowMs = Date.now();
+        const nowIso = new Date(fetchNowMs).toISOString();
+        lastFetchTimeMsRef.current = fetchNowMs;
+        setNowMs(fetchNowMs);
 
-        // Start 3-min manual cooldown after a successful manual refresh (or initial load)
+        // Start 3-min manual cooldown after a successful manual refresh
         if (isManual) {
-          setManualCooldownUntil(nowMs + MANUAL_REFRESH_COOLDOWN_MS);
+          lastManualRefreshMsRef.current = fetchNowMs;
+          setManualCooldownUntil(fetchNowMs + MANUAL_REFRESH_COOLDOWN_MS);
         }
 
         // Low-quota protection: if The Odds API remaining credits drop below 50, force Manual mode
@@ -383,7 +443,7 @@ export function BetStoreProvider({ children }: { children: React.ReactNode }) {
 
         // Reconcile daily Peru-date odds snapshot using ONLY live API odds (never user manual overrides)
         const effectiveDateKey =
-          matchesJson.date || oddsJson.date || getDateKeyInTimezone(new Date(nowMs), tz);
+          matchesJson.date || oddsJson.date || getDateKeyInTimezone(new Date(fetchNowMs), tz);
 
         const baselineEvaluated = analyzeMatchesWithOdds(
           matchesJson.matches,
@@ -392,7 +452,9 @@ export function BetStoreProvider({ children }: { children: React.ReactNode }) {
           effectiveDateKey,
           tz,
           {},
-          {}
+          {},
+          {},
+          fetchNowMs
         );
 
         const freshApiOddsMap: Record<string, number> = {};
@@ -423,10 +485,11 @@ export function BetStoreProvider({ children }: { children: React.ReactNode }) {
           const dropCount = Object.values(computedMovements).filter(
             (m) => m.isStrongDrop
           ).length;
+          const timeLabel = formatLocalTime(nowIso, tz);
           showToast(
             dropCount > 0
-              ? `Cuotas actualizadas · ${dropCount} Dropping Odds (≥5%)`
-              : "Cuotas actualizadas"
+              ? `Cuotas y tickets actualizados · ${timeLabel} · ${dropCount} Dropping Odds`
+              : `Cuotas y tickets actualizados · ${timeLabel}`
           );
         }
       } catch (err) {
@@ -568,7 +631,7 @@ export function BetStoreProvider({ children }: { children: React.ReactNode }) {
     [analyzingMatchIds, showToast]
   );
 
-  // Reactively re-evaluate all matches whenever raw API data, movements, on-demand analyses, or user Betano odds change
+  // Reactively re-evaluate all matches whenever raw API data, 60s clock, movements, on-demand analyses, or user Betano odds change
   const marketData = useMemo<MarketDataState>(() => {
     const { matchesJson, oddsJson, loading, error, fetchedAtIso } = rawMarket;
     if (!matchesJson || !oddsJson) {
@@ -586,6 +649,7 @@ export function BetStoreProvider({ children }: { children: React.ReactNode }) {
 
     const tz = state.settings.timezone || DEFAULT_TIMEZONE;
     const effectiveDateKey = matchesJson.date || oddsJson.date;
+    const effectiveNowMs = nowMs > 0 ? nowMs : Date.now();
     const analyzed = analyzeMatchesWithOdds(
       matchesJson.matches,
       oddsJson.oddsByMatch,
@@ -594,17 +658,21 @@ export function BetStoreProvider({ children }: { children: React.ReactNode }) {
       tz,
       state.customOddsOverrides,
       onDemandAnalyses,
-      oddsMovements
+      oddsMovements,
+      effectiveNowMs
     );
 
     const isLive = matchesJson.source === "live" || oddsJson.source === "live";
-    const betanoCount = analyzed.filter((m) => m.oddsSource === "betano").length;
-    const referenceCount = analyzed.filter((m) => m.oddsSource === "reference").length;
-    const withoutOddsCount = analyzed.filter((m) => !m.hasOdds).length;
-    const todayCount = analyzed.filter((m) => m.dayLabel === "Hoy").length;
-    const tomorrowCount = analyzed.filter((m) => m.dayLabel === "Mañana").length;
-    const strongDropMatchCount = analyzed.filter((m) => m.droppingOddsCount > 0).length;
-    const strongDropSelectionCount = analyzed.reduce(
+    const upcomingOnly = analyzed.filter((m) => m.isPreMatch);
+    const liveOrFinishedCount = analyzed.length - upcomingOnly.length;
+
+    const betanoCount = upcomingOnly.filter((m) => m.oddsSource === "betano").length;
+    const referenceCount = upcomingOnly.filter((m) => m.oddsSource === "reference").length;
+    const withoutOddsCount = upcomingOnly.filter((m) => !m.hasOdds).length;
+    const todayCount = upcomingOnly.filter((m) => m.dayLabel === "Hoy").length;
+    const tomorrowCount = upcomingOnly.filter((m) => m.dayLabel === "Mañana").length;
+    const strongDropMatchCount = upcomingOnly.filter((m) => m.droppingOddsCount > 0).length;
+    const strongDropSelectionCount = upcomingOnly.reduce(
       (sum, m) => sum + m.droppingOddsCount,
       0
     );
@@ -618,6 +686,8 @@ export function BetStoreProvider({ children }: { children: React.ReactNode }) {
       updatedAt: fetchedAtIso || oddsJson.updatedAt || matchesJson.updatedAt,
       notice: matchesJson.notice || oddsJson.notice || null,
       diagnostics: {
+        upcomingPreMatchCount: upcomingOnly.length,
+        liveOrFinishedCount,
         betanoCount,
         referenceCount,
         withoutOddsCount,
@@ -637,6 +707,7 @@ export function BetStoreProvider({ children }: { children: React.ReactNode }) {
     };
   }, [
     rawMarket,
+    nowMs,
     state.settings.timezone,
     state.customOddsOverrides,
     onDemandAnalyses,
@@ -648,6 +719,7 @@ export function BetStoreProvider({ children }: { children: React.ReactNode }) {
     if (slipSelectionIds.length === 0) return [];
     const lookup = new Map<string, EvaluatedSelection>();
     for (const m of marketData.matches) {
+      if (!m.isPreMatch) continue;
       for (const s of m.selections) {
         lookup.set(s.selectionId, s);
       }
@@ -1130,6 +1202,7 @@ export function BetStoreProvider({ children }: { children: React.ReactNode }) {
   const value = useMemo<BetStoreContextValue>(
     () => ({
       hydrated,
+      nowMs,
       settings: state.settings,
       activeBalance,
       activeInitialBalance,
@@ -1167,6 +1240,7 @@ export function BetStoreProvider({ children }: { children: React.ReactNode }) {
     }),
     [
       hydrated,
+      nowMs,
       state.settings,
       state.history,
       state.customOddsOverrides,

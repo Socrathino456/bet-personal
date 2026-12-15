@@ -4,7 +4,8 @@ import {
   getDateKeyInTimezone,
   getPeruDayLabel,
   getTomorrowDateKeyInTimezone,
-  isWithinPeruWindow,
+  isMatchUpcomingPreMatch,
+  isUpcomingWithinHours,
 } from "@/lib/formatters";
 import { getMockMatchesForDate } from "@/lib/mockData";
 import type {
@@ -14,6 +15,8 @@ import type {
   MatchesApiResponse,
   MatchStatus,
 } from "@/types/betting";
+
+export const dynamic = "force-dynamic";
 
 interface ApiFootballFixture {
   fixture: {
@@ -63,30 +66,25 @@ interface ApiFootballOddsResponse {
 
 // Strict Football priority ranking (Tier 1: Top Europe + International, Tier 2: Cups + LatAm)
 const LEAGUE_PRIORITY_RANK: Record<number, number> = {
-  // International Tournaments
   2: 1,   // UEFA Champions League
   3: 1,   // UEFA Europa League
   848: 2, // UEFA Conference League
   13: 1,  // Copa Libertadores
   11: 2,  // Copa Sudamericana
-  // Top 5 European Leagues
   140: 1, // LaLiga
   39: 1,  // Premier League
   135: 1, // Serie A
   78: 1,  // Bundesliga
   61: 1,  // Ligue 1
-  // South America Top Leagues
   281: 2, // Liga 1 Peru
   71: 2,  // Brasileirao Serie A
   128: 2, // Liga Profesional Argentina
-  // Major National Cups
   143: 2, // Copa del Rey
   137: 2, // Coppa Italia
   45: 2,  // FA Cup
   48: 2,  // EFL Cup
   81: 3,  // DFB Pokal
   66: 3,  // Coupe de France
-  // Other strong leagues
   88: 3,  // Eredivisie
   94: 3,  // Primeira Liga
   262: 3, // Liga MX
@@ -98,8 +96,11 @@ function getLeaguePriority(leagueId: number): number {
 }
 
 function mapFixtureStatus(shortCode: string): MatchStatus {
-  if (["1H", "HT", "2H", "ET", "P", "LIVE", "BT"].includes(shortCode)) return "live";
-  if (["FT", "AET", "PEN", "CANC", "ABD", "AWD", "WO"].includes(shortCode)) return "finished";
+  const code = shortCode.toUpperCase();
+  if (["1H", "HT", "2H", "ET", "P", "LIVE", "BT", "INT"].includes(code)) return "live";
+  if (["FT", "AET", "PEN", "PST", "CANC", "ABD", "AWD", "WO", "SUSP"].includes(code)) {
+    return "finished";
+  }
   return "scheduled";
 }
 
@@ -171,7 +172,8 @@ function extractApiFootballError(errors: ApiFootballResponse["errors"]): string 
 async function fetchApiFootballDate(
   dateKey: string,
   timeZone: string,
-  apiKey: string
+  apiKey: string,
+  forceRefresh = false
 ): Promise<{
   fixtures: ApiFootballFixture[];
   httpStatus: number;
@@ -181,13 +183,11 @@ async function fetchApiFootballDate(
   url.searchParams.set("date", dateKey);
   url.searchParams.set("timezone", timeZone);
 
-  const res = await fetch(url.toString(), {
-    headers: {
-      "x-apisports-key": apiKey,
-    },
-    // 30-minute server cache to strictly protect API-Football's 100 req/day quota
-    next: { revalidate: 900 },
-  });
+  const fetchOpts: RequestInit = forceRefresh
+    ? { headers: { "x-apisports-key": apiKey }, cache: "no-store" }
+    : { headers: { "x-apisports-key": apiKey }, next: { revalidate: 900 } };
+
+  const res = await fetch(url.toString(), fetchOpts);
 
   if (!res.ok) {
     return {
@@ -208,22 +208,22 @@ async function fetchApiFootballDate(
 
 /**
  * Fetches additional real odds (BTTS, Double Chance, Goals +1.5/-3.5, Corners, Cards)
- * from API-Football for a single top fixture. Cached 30 min (revalidate: 1800).
+ * from API-Football for a single top fixture.
  */
 async function fetchFixtureExtraOdds(
   fixture: ApiFootballFixture,
-  apiKey: string
+  apiKey: string,
+  forceRefresh = false
 ): Promise<BetanoOutcome[]> {
   try {
     const url = new URL("https://v3.football.api-sports.io/odds");
     url.searchParams.set("fixture", String(fixture.fixture.id));
 
-    const res = await fetch(url.toString(), {
-      headers: {
-        "x-apisports-key": apiKey,
-      },
-      next: { revalidate: 900 },
-    });
+    const fetchOpts: RequestInit = forceRefresh
+      ? { headers: { "x-apisports-key": apiKey }, cache: "no-store" }
+      : { headers: { "x-apisports-key": apiKey }, next: { revalidate: 900 } };
+
+    const res = await fetch(url.toString(), fetchOpts);
 
     if (!res.ok) return [];
     const data = (await res.json()) as ApiFootballOddsResponse;
@@ -413,11 +413,16 @@ async function fetchFixtureExtraOdds(
 
 export async function GET(request: NextRequest) {
   const now = new Date();
+  const nowMs = now.getTime();
   const tzParam = request.nextUrl.searchParams.get("tz") || DEFAULT_TIMEZONE;
   const dateParam = request.nextUrl.searchParams.get("date");
+  const forceRefresh = request.nextUrl.searchParams.get("force") === "1";
   const todayLima = dateParam || getDateKeyInTimezone(now, tzParam);
   const tomorrowLima = getTomorrowDateKeyInTimezone(now, tzParam);
   const updatedAt = now.toISOString();
+  const cacheHeader = forceRefresh
+    ? "no-store, max-age=0"
+    : "public, s-maxage=900, stale-while-revalidate=300";
 
   const apiFootballKey = process.env.API_FOOTBALL_KEY?.trim();
   const hasOddsKey = Boolean(process.env.THE_ODDS_API_KEY?.trim());
@@ -445,7 +450,7 @@ export async function GET(request: NextRequest) {
     };
     return NextResponse.json(payload, {
       headers: {
-        "Cache-Control": "public, s-maxage=900, stale-while-revalidate=300",
+        "Cache-Control": cacheHeader,
       },
     });
   }
@@ -466,11 +471,18 @@ export async function GET(request: NextRequest) {
         tomorrowCount: 0,
       },
     };
-    return NextResponse.json(payload);
+    return NextResponse.json(payload, {
+      headers: { "Cache-Control": cacheHeader },
+    });
   }
 
   try {
-    const todayResult = await fetchApiFootballDate(todayLima, tzParam, apiFootballKey!);
+    const todayResult = await fetchApiFootballDate(
+      todayLima,
+      tzParam,
+      apiFootballKey!,
+      forceRefresh
+    );
 
     if (todayResult.errorDetail && todayResult.fixtures.length === 0) {
       const payload: MatchesApiResponse = {
@@ -490,54 +502,75 @@ export async function GET(request: NextRequest) {
           tomorrowCount: 0,
         },
       };
-      return NextResponse.json(payload);
+      return NextResponse.json(payload, {
+        headers: { "Cache-Control": "no-store, max-age=0" },
+      });
     }
 
-    const activeToday = todayResult.fixtures.filter(
-      (f) => mapFixtureStatus(f.fixture.status.short) !== "finished"
+    const isFixturePreMatch = (f: ApiFootballFixture) =>
+      isMatchUpcomingPreMatch(
+        {
+          commenceTime: f.fixture.date,
+          status: mapFixtureStatus(f.fixture.status.short),
+          rawStatusCode: f.fixture.status.short,
+        },
+        nowMs
+      );
+
+    const upcomingToday = todayResult.fixtures.filter(isFixturePreMatch);
+    const startedOrFinishedToday = todayResult.fixtures.filter(
+      (f) => !isFixturePreMatch(f)
     );
 
-    let combinedFixtures = [...activeToday];
+    let upcomingFixtures = [...upcomingToday];
     let windowExtended24h = false;
 
-    if (activeToday.length < 3) {
+    // Automatically extend to the next 24 hours (tomorrow in Peru) if fewer than 4 upcoming pre-match fixtures remain today
+    if (upcomingToday.length < 4) {
       const tomorrowResult = await fetchApiFootballDate(
         tomorrowLima,
         tzParam,
-        apiFootballKey!
+        apiFootballKey!,
+        forceRefresh
       );
       const next24hTomorrow = tomorrowResult.fixtures.filter(
         (f) =>
-          mapFixtureStatus(f.fixture.status.short) !== "finished" &&
-          isWithinPeruWindow(f.fixture.date, now, 24, todayLima, tzParam)
+          isFixturePreMatch(f) && isUpcomingWithinHours(f.fixture.date, nowMs, 24)
       );
       if (next24hTomorrow.length > 0) {
         windowExtended24h = true;
-        combinedFixtures = [...combinedFixtures, ...next24hTomorrow];
+        upcomingFixtures = [...upcomingFixtures, ...next24hTomorrow];
       }
     }
 
-    // Strict Football league & cup priority ordering
-    const sortedFixtures = combinedFixtures.sort((a, b) => {
-      const prioDiff = getLeaguePriority(a.league.id) - getLeaguePriority(b.league.id);
-      if (prioDiff !== 0) return prioDiff;
-      return new Date(a.fixture.date).getTime() - new Date(b.fixture.date).getTime();
-    });
+    // Sort upcoming fixtures by league priority then kickoff, and keep up to 48 upcoming + 12 live/finished for secondary tab
+    const sortedUpcoming = upcomingFixtures
+      .sort((a, b) => {
+        const prioDiff = getLeaguePriority(a.league.id) - getLeaguePriority(b.league.id);
+        if (prioDiff !== 0) return prioDiff;
+        return new Date(a.fixture.date).getTime() - new Date(b.fixture.date).getTime();
+      })
+      .slice(0, 48);
 
-    const selectedFixtures = sortedFixtures.slice(0, 60);
+    const sortedNonPreMatch = startedOrFinishedToday
+      .sort((a, b) => {
+        const prioDiff = getLeaguePriority(a.league.id) - getLeaguePriority(b.league.id);
+        if (prioDiff !== 0) return prioDiff;
+        return new Date(b.fixture.date).getTime() - new Date(a.fixture.date).getTime();
+      })
+      .slice(0, 12);
 
-    // Enrich top 4 highest-priority scheduled football fixtures with API-Football special odds
-    // (strictly capped at 4 requests per 30-min cache window to stay safely under 100 req/day)
-    const topForSpecialOdds = selectedFixtures
-      .filter((f) => mapFixtureStatus(f.fixture.status.short) === "scheduled")
-      .slice(0, 4);
+    const selectedFixtures = [...sortedUpcoming, ...sortedNonPreMatch];
+
+    // Enrich top 4 highest-priority UPCOMING pre-match football fixtures with API-Football extra odds
+    const topForSpecialOdds = sortedUpcoming.slice(0, 4);
 
     const extraOddsMap = new Map<number, BetanoOutcome[]>();
     if (topForSpecialOdds.length > 0) {
       const extraResults = await Promise.all(
         topForSpecialOdds.map(async (f) => ({
           id: f.fixture.id,
-          outcomes: await fetchFixtureExtraOdds(f, apiFootballKey!),
+          outcomes: await fetchFixtureExtraOdds(f, apiFootballKey!, forceRefresh),
         }))
       );
       for (const item of extraResults) {
@@ -558,6 +591,7 @@ export async function GET(request: NextRequest) {
       awayTeam: f.teams.away.name,
       commenceTime: f.fixture.date,
       status: mapFixtureStatus(f.fixture.status.short),
+      rawStatusCode: f.fixture.status.short,
       stats: buildBaselineFootballStats(f.fixture.id),
       statsSource: "api_football",
       dayLabel: getPeruDayLabel(f.fixture.date, todayLima, tzParam),
@@ -587,7 +621,7 @@ export async function GET(request: NextRequest) {
 
     return NextResponse.json(payload, {
       headers: {
-        "Cache-Control": "public, s-maxage=900, stale-while-revalidate=300",
+        "Cache-Control": cacheHeader,
       },
     });
   } catch (error) {

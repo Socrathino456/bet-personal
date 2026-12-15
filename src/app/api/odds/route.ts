@@ -5,8 +5,9 @@ import {
   getPeruDayLabel,
   getSportPriorityRank,
   getTomorrowDateKeyInTimezone,
-  isWithinPeruWindow,
+  isUpcomingWithinHours,
   normalizeTeamName,
+  PRE_MATCH_CUTOFF_MS,
 } from "@/lib/formatters";
 import { getMockBetanoOdds } from "@/lib/mockData";
 import type {
@@ -16,6 +17,8 @@ import type {
   OddsApiResponse,
   SportType,
 } from "@/types/betting";
+
+export const dynamic = "force-dynamic";
 
 interface TheOddsApiOutcome {
   name: string;
@@ -99,14 +102,18 @@ const PRIORITY_CUP_AND_LEAGUE_KEYS = [
   "soccer_conmebol_copa_libertadores",
 ];
 
-async function fetchActiveOddsSports(oddsApiKey: string): Promise<TheOddsApiSport[]> {
+async function fetchActiveOddsSports(
+  oddsApiKey: string,
+  forceRefresh = false
+): Promise<TheOddsApiSport[]> {
   try {
     // /v4/sports costs 0 quota credits on The Odds API and tells us which cups/leagues are active right now
     const url = new URL("https://api.the-odds-api.com/v4/sports/");
     url.searchParams.set("apiKey", oddsApiKey);
-    const res = await fetch(url.toString(), {
-      next: { revalidate: 900 },
-    });
+    const res = await fetch(
+      url.toString(),
+      forceRefresh ? { cache: "no-store" } : { next: { revalidate: 900 } }
+    );
     if (!res.ok) return [];
     const data = (await res.json()) as TheOddsApiSport[];
     return Array.isArray(data) ? data.filter((s) => s.active) : [];
@@ -523,7 +530,8 @@ function buildConsensusReferenceOutcomes(
 async function fetchOddsSportEndpoint(
   sportKey: string,
   oddsApiKey: string,
-  markets = "h2h,totals"
+  markets = "h2h,totals",
+  forceRefresh = false
 ): Promise<{
   events: TheOddsApiEvent[];
   httpStatus: number;
@@ -536,10 +544,10 @@ async function fetchOddsSportEndpoint(
   url.searchParams.set("markets", markets);
   url.searchParams.set("oddsFormat", "decimal");
 
-  const res = await fetch(url.toString(), {
-    // 30-minute server cache to strictly protect free-tier credits
-    next: { revalidate: 900 },
-  });
+  const res = await fetch(
+    url.toString(),
+    forceRefresh ? { cache: "no-store" } : { next: { revalidate: 900 } }
+  );
 
   const remainingQuota = res.headers.get("x-requests-remaining") ?? undefined;
 
@@ -569,7 +577,12 @@ async function fetchOddsSportEndpoint(
 
 export async function GET(request: NextRequest) {
   const now = new Date();
+  const nowMs = now.getTime();
   const tzParam = request.nextUrl.searchParams.get("tz") || DEFAULT_TIMEZONE;
+  const forceRefresh = request.nextUrl.searchParams.get("force") === "1";
+  const cacheControlHeader = forceRefresh
+    ? "no-store, max-age=0"
+    : "public, s-maxage=900, stale-while-revalidate=300";
   const todayLima = getDateKeyInTimezone(now, tzParam);
   const tomorrowLima = getTomorrowDateKeyInTimezone(now, tzParam);
   const updatedAt = now.toISOString();
@@ -602,7 +615,7 @@ export async function GET(request: NextRequest) {
     };
     return NextResponse.json(payload, {
       headers: {
-        "Cache-Control": "public, s-maxage=900, stale-while-revalidate=300",
+        "Cache-Control": cacheControlHeader,
       },
     });
   }
@@ -616,9 +629,9 @@ export async function GET(request: NextRequest) {
 
     // Priority 1 & 3 via /upcoming + Priority 2 NBA + 0-credit /v4/sports active list
     const [upcomingRes, nbaRes, activeSports] = await Promise.all([
-      fetchOddsSportEndpoint("upcoming", oddsApiKey, "h2h,totals"),
-      fetchOddsSportEndpoint("basketball_nba", oddsApiKey, "h2h,spreads,totals"),
-      fetchActiveOddsSports(oddsApiKey),
+      fetchOddsSportEndpoint("upcoming", oddsApiKey, "h2h,totals", forceRefresh),
+      fetchOddsSportEndpoint("basketball_nba", oddsApiKey, "h2h,spreads,totals", forceRefresh),
+      fetchActiveOddsSports(oddsApiKey, forceRefresh),
     ]);
 
     let lastHttpStatus = upcomingRes.httpStatus;
@@ -677,7 +690,9 @@ export async function GET(request: NextRequest) {
       upcomingRes.httpStatus !== 429
     ) {
       const extraResults = await Promise.all(
-        keysToQuery.map((k) => fetchOddsSportEndpoint(k, oddsApiKey, "h2h,totals"))
+        keysToQuery.map((k) =>
+          fetchOddsSportEndpoint(k, oddsApiKey, "h2h,totals", forceRefresh)
+        )
       );
       for (const r of extraResults) {
         if (r.remainingQuota) remainingQuota = r.remainingQuota;
@@ -689,36 +704,40 @@ export async function GET(request: NextRequest) {
 
     const allEvents = Array.from(eventMap.values());
 
-    // Priority filter: keep today in America/Lima; if < 3 Football+NBA remain today, expand to next 24h
-    const todayPrimaryEvents = allEvents.filter((ev) => {
+    // Strict pre-match cutoff: exclude any event already started or starting in <= 5 minutes
+    const cutoffMs = nowMs + PRE_MATCH_CUTOFF_MS;
+    const upcomingPreMatchEvents = allEvents.filter((ev) => {
+      const kickoffMs = new Date(ev.commence_time).getTime();
+      return !Number.isNaN(kickoffMs) && kickoffMs > cutoffMs;
+    });
+
+    // Priority filter: keep upcoming today in America/Lima; if < 4 Football+NBA remain today, expand to next 24h
+    const todayPrimaryEvents = upcomingPreMatchEvents.filter((ev) => {
       const sport = inferSportFromKey(ev.sport_key);
       return (
         (sport === "football" || sport === "basketball") &&
-        getDateKeyInTimezone(new Date(ev.commence_time), tzParam) === todayLima &&
-        new Date(ev.commence_time).getTime() >= now.getTime() - 2 * 60 * 60 * 1000
+        getDateKeyInTimezone(new Date(ev.commence_time), tzParam) === todayLima
       );
     });
 
-    const todayAllEvents = allEvents.filter(
-      (ev) =>
-        getDateKeyInTimezone(new Date(ev.commence_time), tzParam) === todayLima &&
-        new Date(ev.commence_time).getTime() >= now.getTime() - 2 * 60 * 60 * 1000
+    const todayAllEvents = upcomingPreMatchEvents.filter(
+      (ev) => getDateKeyInTimezone(new Date(ev.commence_time), tzParam) === todayLima
     );
 
     let windowExtended24h = false;
     let selectedEvents = todayAllEvents;
 
-    if (todayPrimaryEvents.length < 3) {
-      const next24hEvents = allEvents.filter((ev) =>
-        isWithinPeruWindow(ev.commence_time, now, 24, todayLima, tzParam)
+    if (todayPrimaryEvents.length < 4 || todayAllEvents.length < 4) {
+      const next24hEvents = upcomingPreMatchEvents.filter((ev) =>
+        isUpcomingWithinHours(ev.commence_time, nowMs, 24)
       );
       if (next24hEvents.length > todayAllEvents.length) {
         windowExtended24h = true;
         selectedEvents = next24hEvents;
-      } else if (next24hEvents.length === 0 && allEvents.length > 0) {
+      } else if (next24hEvents.length < 4 && upcomingPreMatchEvents.length > next24hEvents.length) {
         windowExtended24h = true;
-        selectedEvents = allEvents
-          .filter((ev) => isWithinPeruWindow(ev.commence_time, now, 48, todayLima, tzParam))
+        selectedEvents = upcomingPreMatchEvents
+          .filter((ev) => isUpcomingWithinHours(ev.commence_time, nowMs, 48))
           .slice(0, 24);
       }
     }
@@ -873,7 +892,7 @@ export async function GET(request: NextRequest) {
 
     return NextResponse.json(payload, {
       headers: {
-        "Cache-Control": "public, s-maxage=900, stale-while-revalidate=300",
+        "Cache-Control": cacheControlHeader,
       },
     });
   } catch (error) {

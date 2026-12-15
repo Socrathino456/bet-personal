@@ -122,6 +122,8 @@ export interface MatchItem {
   awayTeam: string;
   commenceTime: string;
   status: MatchStatus;
+  /** Original provider status code (e.g. NS, 1H, HT, FT, PST, CANC) */
+  rawStatusCode?: string;
   stats: MatchStats;
   statsSource?: StatsSourceType;
   dayLabel?: MatchDayLabel;
@@ -176,6 +178,8 @@ export interface MatchWithAnalysis extends MatchItem {
   oddsSource: OddsSourceType;
   bookmakerLabel: string;
   hasOdds: boolean;
+  /** True only if status is scheduled and kickoff is > 5 minutes in the future */
+  isPreMatch: boolean;
   /** True when user ran on-demand analysis or entered custom Betano odds on this match */
   onDemandAnalyzed?: boolean;
   predictionAdvice?: string;

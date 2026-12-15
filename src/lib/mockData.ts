@@ -1,17 +1,18 @@
 import {
   DEFAULT_TIMEZONE,
   getDateKeyInTimezone,
-  getTomorrowDateKeyInTimezone,
+  getPeruDayLabel,
 } from "@/lib/formatters";
 import type { BetanoOddsEntry, MatchItem } from "@/types/betting";
 
 /**
- * Builds an ISO timestamp for a given Peru date (America/Lima, UTC-5) at HH:mm.
+ * Builds an ISO kickoff timestamp offset by `hoursFromNow` from `now`, rounded to nearest 15 min,
+ * so Mock Mode always provides realistic upcoming pre-match fixtures regardless of the hour of day.
  */
-function buildLimaIso(dateKey: string, hourLima: number, minuteLima: number): string {
-  const hh = String(hourLima).padStart(2, "0");
-  const mm = String(minuteLima).padStart(2, "0");
-  return new Date(`${dateKey}T${hh}:${mm}:00-05:00`).toISOString();
+function buildRelativeIso(now: Date, hoursFromNow: number): string {
+  const rawMs = now.getTime() + hoursFromNow * 60 * 60 * 1000;
+  const roundedMs = Math.round(rawMs / (15 * 60 * 1000)) * (15 * 60 * 1000);
+  return new Date(roundedMs).toISOString();
 }
 
 export function getMockMatchesForDate(
@@ -20,7 +21,14 @@ export function getMockMatchesForDate(
 ): MatchItem[] {
   const now = new Date();
   const targetDate = dateKey ?? getDateKeyInTimezone(now, timeZone);
-  const tomorrowDate = getTomorrowDateKeyInTimezone(now, timeZone);
+
+  const mkTime = (hoursFromNow: number) => {
+    const iso = buildRelativeIso(now, hoursFromNow);
+    return {
+      commenceTime: iso,
+      dayLabel: getPeruDayLabel(iso, targetDate, timeZone),
+    };
+  };
 
   return [
     {
@@ -32,10 +40,10 @@ export function getMockMatchesForDate(
       leaguePriority: 1,
       homeTeam: "Real Madrid",
       awayTeam: "Sevilla",
-      commenceTime: buildLimaIso(targetDate, 14, 0),
+      ...mkTime(1.5),
       status: "scheduled",
+      rawStatusCode: "NS",
       statsSource: "mock",
-      dayLabel: "Hoy",
       stats: {
         home: {
           last5: ["W", "W", "D", "W", "W"],
@@ -73,10 +81,10 @@ export function getMockMatchesForDate(
       leaguePriority: 1,
       homeTeam: "Arsenal",
       awayTeam: "Aston Villa",
-      commenceTime: buildLimaIso(targetDate, 15, 0),
+      ...mkTime(2.5),
       status: "scheduled",
+      rawStatusCode: "NS",
       statsSource: "mock",
-      dayLabel: "Hoy",
       stats: {
         home: {
           last5: ["W", "W", "W", "D", "W"],
@@ -114,10 +122,10 @@ export function getMockMatchesForDate(
       leaguePriority: 1,
       homeTeam: "Manchester City",
       awayTeam: "Brighton",
-      commenceTime: buildLimaIso(targetDate, 15, 30),
+      ...mkTime(3.25),
       status: "scheduled",
+      rawStatusCode: "NS",
       statsSource: "mock",
-      dayLabel: "Hoy",
       stats: {
         home: {
           last5: ["W", "D", "W", "W", "W"],
@@ -155,10 +163,10 @@ export function getMockMatchesForDate(
       leaguePriority: 1,
       homeTeam: "Inter de Milán",
       awayTeam: "Atlético Madrid",
-      commenceTime: buildLimaIso(targetDate, 15, 0),
+      ...mkTime(4.0),
       status: "scheduled",
+      rawStatusCode: "NS",
       statsSource: "mock",
-      dayLabel: "Hoy",
       stats: {
         home: {
           last5: ["W", "W", "W", "W", "D"],
@@ -196,10 +204,10 @@ export function getMockMatchesForDate(
       leaguePriority: 2,
       homeTeam: "Alianza Lima",
       awayTeam: "Universitario",
-      commenceTime: buildLimaIso(targetDate, 20, 0),
+      ...mkTime(5.5),
       status: "scheduled",
+      rawStatusCode: "NS",
       statsSource: "mock",
-      dayLabel: "Hoy",
       stats: {
         home: {
           last5: ["W", "W", "D", "W", "L"],
@@ -237,10 +245,10 @@ export function getMockMatchesForDate(
       leaguePriority: 2,
       homeTeam: "Sporting Cristal",
       awayTeam: "FBC Melgar",
-      commenceTime: buildLimaIso(tomorrowDate, 11, 0),
+      ...mkTime(14.0),
       status: "scheduled",
+      rawStatusCode: "NS",
       statsSource: "mock",
-      dayLabel: "Mañana",
       stats: {
         home: {
           last5: ["W", "D", "W", "W", "D"],
@@ -278,10 +286,10 @@ export function getMockMatchesForDate(
       leaguePriority: 10,
       homeTeam: "Boston Celtics",
       awayTeam: "Miami Heat",
-      commenceTime: buildLimaIso(targetDate, 19, 30),
+      ...mkTime(2.0),
       status: "scheduled",
+      rawStatusCode: "NS",
       statsSource: "mock",
-      dayLabel: "Hoy",
       stats: {
         home: {
           last5: ["W", "W", "W", "L", "W"],
@@ -309,10 +317,10 @@ export function getMockMatchesForDate(
       leaguePriority: 10,
       homeTeam: "Oklahoma City Thunder",
       awayTeam: "Dallas Mavericks",
-      commenceTime: buildLimaIso(targetDate, 20, 0),
+      ...mkTime(3.0),
       status: "scheduled",
+      rawStatusCode: "NS",
       statsSource: "mock",
-      dayLabel: "Hoy",
       stats: {
         home: {
           last5: ["W", "W", "W", "W", "L"],
@@ -340,10 +348,10 @@ export function getMockMatchesForDate(
       leaguePriority: 10,
       homeTeam: "Los Angeles Lakers",
       awayTeam: "Denver Nuggets",
-      commenceTime: buildLimaIso(targetDate, 22, 0),
+      ...mkTime(4.5),
       status: "scheduled",
+      rawStatusCode: "NS",
       statsSource: "mock",
-      dayLabel: "Hoy",
       stats: {
         home: {
           last5: ["W", "L", "W", "W", "L"],
@@ -371,10 +379,10 @@ export function getMockMatchesForDate(
       leaguePriority: 10,
       homeTeam: "Golden State Warriors",
       awayTeam: "Phoenix Suns",
-      commenceTime: buildLimaIso(targetDate, 22, 30),
-      status: "scheduled",
+      ...mkTime(-1.5),
+      status: "live",
+      rawStatusCode: "LIVE",
       statsSource: "mock",
-      dayLabel: "Hoy",
       stats: {
         home: {
           last5: ["L", "W", "W", "L", "W"],

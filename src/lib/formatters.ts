@@ -72,6 +72,67 @@ export function getPeruDayLabel(
   return matchDateKey === todayKey ? "Hoy" : "Mañana";
 }
 
+export const PRE_MATCH_CUTOFF_MS = 5 * 60 * 1000; // 5 minutes before kickoff
+
+export const NON_PREMATCH_STATUS_CODES = new Set([
+  "LIVE",
+  "1H",
+  "2H",
+  "HT",
+  "ET",
+  "P",
+  "BT",
+  "FT",
+  "AET",
+  "PEN",
+  "PST",
+  "CANC",
+  "ABD",
+  "AWD",
+  "WO",
+  "SUSP",
+  "INT",
+]);
+
+/**
+ * Strict pre-match check:
+ * - Excludes any match whose status is not "scheduled"
+ * - Excludes any disallowed raw provider status (LIVE, 1H, 2H, HT, FT, AET, PEN, PST, CANC, etc.)
+ * - Excludes any match that already started or begins within <= 5 minutes of `nowMs`
+ */
+export function isMatchUpcomingPreMatch(
+  match: {
+    commenceTime: string;
+    status?: string;
+    rawStatusCode?: string;
+  },
+  nowMs: number = Date.now()
+): boolean {
+  if (match.status && match.status !== "scheduled") return false;
+  if (
+    match.rawStatusCode &&
+    NON_PREMATCH_STATUS_CODES.has(match.rawStatusCode.toUpperCase())
+  ) {
+    return false;
+  }
+  const ts = new Date(match.commenceTime).getTime();
+  if (!Number.isFinite(ts)) return false;
+  return ts > nowMs + PRE_MATCH_CUTOFF_MS;
+}
+
+/**
+ * Checks if a match kickoff is strictly upcoming (> now + 5m) and within `hoursAhead` (default 24h).
+ */
+export function isUpcomingWithinHours(
+  isoDate: string,
+  nowMs: number = Date.now(),
+  hoursAhead = 24
+): boolean {
+  const ts = new Date(isoDate).getTime();
+  if (!Number.isFinite(ts)) return false;
+  return ts > nowMs + PRE_MATCH_CUTOFF_MS && ts <= nowMs + hoursAhead * 60 * 60 * 1000;
+}
+
 /**
  * Checks if a match kickoff is within the active Peru window:
  * from 2 hours ago (in-progress) through the next `hoursAhead` hours (default 24h)
@@ -93,7 +154,6 @@ export function isWithinPeruWindow(
 
   if (ts >= minMs && ts <= maxMs) return true;
 
-  // Also include any remaining match strictly on today's Peru date
   if (todayKeyLima) {
     const matchKey = getDateKeyInTimezone(new Date(ts), timeZone);
     if (matchKey === todayKeyLima && ts >= minMs) return true;

@@ -1,3 +1,4 @@
+import { isMatchUpcomingPreMatch } from "@/lib/formatters";
 import type {
   EvaluatedSelection,
   GeneratedTicket,
@@ -155,6 +156,7 @@ function pickDiverseMatchSelections(
 
 export interface TicketGenerationOptions {
   includeReferenceOdds?: boolean;
+  nowMs?: number;
 }
 
 export interface TicketGenerationResult {
@@ -169,7 +171,8 @@ export interface TicketGenerationResult {
 
 /**
  * Generates 3 diverse tickets prioritizing 1. Football -> 2. NBA (never letting "Other" displace them):
- * - Ticket A: Seguras / Base (Double Chance, Over 1.5 goals, NBA Totals, solid favorites)
+ * - Strictly excludes any match already started, starting within <= 5 minutes, or with a non-scheduled status.
+ * - Ticket A: Seguras / Base (Double Chance, Over 1.5 goals, NBA Totals, solid anchors)
  * - Ticket B: Combinada Variada (2-3 uncorrelated legs mixing distinct market types)
  * - Ticket C: Especiales / Valor (EV+ or best projection in BTTS, Over 2.5, Corners, Cards, Shots on Target)
  */
@@ -181,15 +184,21 @@ export function generateDailyTickets(
   options: TicketGenerationOptions = {}
 ): TicketGenerationResult {
   const includeReferenceOdds = options.includeReferenceOdds ?? true;
+  const effectiveNowMs = options.nowMs ?? Date.now();
   const budget = computeBankrollMetrics(balance, riskProfile, stakedToday);
   const { riskConfig, remainingDailyCap } = budget;
 
+  // Strict pre-match gate: NEVER include started, imminent (<= 5 min), live, finished, postponed, or cancelled matches
+  const upcomingPreMatch = analyzedMatches.filter(
+    (m) => m.isPreMatch && isMatchUpcomingPreMatch(m, effectiveNowMs)
+  );
+
   // Strict Priority: use Football + NBA first; only fall back to "other" if Football+NBA have 0 odds
-  const primaryMatches = analyzedMatches.filter(
+  const primaryMatches = upcomingPreMatch.filter(
     (m) => m.sport === "football" || m.sport === "basketball"
   );
   const poolMatches =
-    primaryMatches.some((m) => m.hasOdds) ? primaryMatches : analyzedMatches;
+    primaryMatches.some((m) => m.hasOdds) ? primaryMatches : upcomingPreMatch;
 
   const betanoMatches = poolMatches.filter((m) => m.oddsSource === "betano" && m.hasOdds);
   const referenceMatches = poolMatches.filter(
