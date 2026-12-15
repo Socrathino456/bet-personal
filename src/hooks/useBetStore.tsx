@@ -79,6 +79,13 @@ export interface MarketDiagnosticsSummary {
   oddsApi?: ApiDiagnostics;
 }
 
+interface RawMarketPayload {
+  matchesJson: MatchesApiResponse | null;
+  oddsJson: OddsApiResponse | null;
+  loading: boolean;
+  error: string | null;
+}
+
 interface MarketDataState {
   matches: MatchWithAnalysis[];
   loading: boolean;
@@ -100,6 +107,7 @@ interface BetStoreContextValue {
   dailyStatus: DailyStatusSummary;
   marketData: MarketDataState;
   slipSelections: EvaluatedSelection[];
+  customOddsOverrides: Record<string, number>;
   toastMessage: string | null;
   clearToast: () => void;
   showToast: (msg: string) => void;
@@ -108,6 +116,7 @@ interface BetStoreContextValue {
   updateStopLimits: (stopLossPct: number, stopWinPct: number) => void;
   toggleSimulationMode: (enabled?: boolean) => void;
   toggleIncludeReferenceOdds: (enabled?: boolean) => void;
+  setCustomOdds: (selectionId: string, odds: number | null) => void;
   resetPaperAccount: (newBalance?: number) => void;
   completeOnboarding: (balance: number, currency: Currency, profile: RiskProfile) => void;
   recordTicketBet: (ticket: GeneratedTicket) => void;
@@ -137,7 +146,6 @@ function loadPersistedState(): PersistedState {
       settings: {
         ...DEFAULT_SETTINGS,
         ...(parsed.settings ?? {}),
-        // Ensure existing users migrating from v1 get Peru timezone & includeReferenceOdds=true by default
         timezone: parsed.settings?.timezone || DEFAULT_TIMEZONE,
         includeReferenceOdds:
           typeof parsed.settings?.includeReferenceOdds === "boolean"
@@ -163,19 +171,16 @@ const EMPTY_DIAGNOSTICS: MarketDiagnosticsSummary = {
 export function BetStoreProvider({ children }: { children: React.ReactNode }) {
   const [hydrated, setHydrated] = useState(false);
   const [state, setState] = useState<PersistedState>(DEFAULT_PERSISTED);
-  const [slipSelections, setSlipSelections] = useState<EvaluatedSelection[]>([]);
+  const [slipSelectionIds, setSlipSelectionIds] = useState<string[]>([]);
+  const [customOddsOverrides, setCustomOddsOverrides] = useState<Record<string, number>>({});
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [clientTodayKey, setClientTodayKey] = useState<string>("");
 
-  const [marketData, setMarketData] = useState<MarketDataState>({
-    matches: [],
+  const [rawMarket, setRawMarket] = useState<RawMarketPayload>({
+    matchesJson: null,
+    oddsJson: null,
     loading: true,
     error: null,
-    source: "mock",
-    dateKey: "",
-    updatedAt: null,
-    notice: null,
-    diagnostics: EMPTY_DIAGNOSTICS,
   });
 
   const showToast = useCallback((msg: string) => {
@@ -192,7 +197,6 @@ export function BetStoreProvider({ children }: { children: React.ReactNode }) {
     return () => window.clearTimeout(timer);
   }, [toastMessage]);
 
-  // Hydrate client state safely after mount
   useEffect(() => {
     const stored = loadPersistedState();
     const tz = stored.settings.timezone || DEFAULT_TIMEZONE;
@@ -202,19 +206,18 @@ export function BetStoreProvider({ children }: { children: React.ReactNode }) {
     setHydrated(true);
   }, []);
 
-  // Persist changes to localStorage
   useEffect(() => {
     if (!hydrated) return;
     try {
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
     } catch {
-      // Ignore storage quota issues in restricted browsers
+      // Ignore storage quota issues
     }
   }, [state, hydrated]);
 
   const refreshMarketData = useCallback(async () => {
     const tz = state.settings.timezone || DEFAULT_TIMEZONE;
-    setMarketData((prev) => ({ ...prev, loading: true, error: null }));
+    setRawMarket((prev) => ({ ...prev, loading: true, error: null }));
 
     try {
       const [matchesRes, oddsRes] = await Promise.all([
@@ -229,47 +232,14 @@ export function BetStoreProvider({ children }: { children: React.ReactNode }) {
       const matchesJson = (await matchesRes.json()) as MatchesApiResponse;
       const oddsJson = (await oddsRes.json()) as OddsApiResponse;
 
-      const effectiveDateKey = matchesJson.date || oddsJson.date;
-      const analyzed = analyzeMatchesWithOdds(
-        matchesJson.matches,
-        oddsJson.oddsByMatch,
-        oddsJson.oddsEntries,
-        effectiveDateKey,
-        tz
-      );
-
-      const isLive = matchesJson.source === "live" || oddsJson.source === "live";
-      const betanoCount = analyzed.filter((m) => m.oddsSource === "betano").length;
-      const referenceCount = analyzed.filter((m) => m.oddsSource === "reference").length;
-      const withoutOddsCount = analyzed.filter((m) => !m.hasOdds).length;
-      const todayCount = analyzed.filter((m) => m.dayLabel === "Hoy").length;
-      const tomorrowCount = analyzed.filter((m) => m.dayLabel === "Mañana").length;
-
-      setMarketData({
-        matches: analyzed,
+      setRawMarket({
+        matchesJson,
+        oddsJson,
         loading: false,
         error: null,
-        source: isLive ? "live" : "mock",
-        dateKey: effectiveDateKey,
-        updatedAt: oddsJson.updatedAt || matchesJson.updatedAt,
-        notice: matchesJson.notice || oddsJson.notice || null,
-        diagnostics: {
-          betanoCount,
-          referenceCount,
-          withoutOddsCount,
-          todayCount,
-          tomorrowCount,
-          windowExtended24h: Boolean(
-            matchesJson.diagnostics?.windowExtended24h ||
-              oddsJson.diagnostics?.windowExtended24h ||
-              tomorrowCount > 0
-          ),
-          matchesApi: matchesJson.diagnostics,
-          oddsApi: oddsJson.diagnostics,
-        },
       });
     } catch (err) {
-      setMarketData((prev) => ({
+      setRawMarket((prev) => ({
         ...prev,
         loading: false,
         error: err instanceof Error ? err.message : "Error inesperado al cargar partidos",
@@ -280,6 +250,94 @@ export function BetStoreProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     void refreshMarketData();
   }, [refreshMarketData]);
+
+  // Re-evaluate matches reactively whenever raw payloads OR user custom Betano odds change
+  const marketData = useMemo<MarketDataState>(() => {
+    const { matchesJson, oddsJson, loading, error } = rawMarket;
+    if (!matchesJson || !oddsJson) {
+      return {
+        matches: [],
+        loading,
+        error,
+        source: "mock",
+        dateKey: "",
+        updatedAt: null,
+        notice: null,
+        diagnostics: EMPTY_DIAGNOSTICS,
+      };
+    }
+
+    const tz = state.settings.timezone || DEFAULT_TIMEZONE;
+    const effectiveDateKey = matchesJson.date || oddsJson.date;
+    const analyzed = analyzeMatchesWithOdds(
+      matchesJson.matches,
+      oddsJson.oddsByMatch,
+      oddsJson.oddsEntries,
+      effectiveDateKey,
+      tz,
+      customOddsOverrides
+    );
+
+    const isLive = matchesJson.source === "live" || oddsJson.source === "live";
+    const betanoCount = analyzed.filter((m) => m.oddsSource === "betano").length;
+    const referenceCount = analyzed.filter((m) => m.oddsSource === "reference").length;
+    const withoutOddsCount = analyzed.filter((m) => !m.hasOdds).length;
+    const todayCount = analyzed.filter((m) => m.dayLabel === "Hoy").length;
+    const tomorrowCount = analyzed.filter((m) => m.dayLabel === "Mañana").length;
+
+    return {
+      matches: analyzed,
+      loading,
+      error,
+      source: isLive ? "live" : "mock",
+      dateKey: effectiveDateKey,
+      updatedAt: oddsJson.updatedAt || matchesJson.updatedAt,
+      notice: matchesJson.notice || oddsJson.notice || null,
+      diagnostics: {
+        betanoCount,
+        referenceCount,
+        withoutOddsCount,
+        todayCount,
+        tomorrowCount,
+        windowExtended24h: Boolean(
+          matchesJson.diagnostics?.windowExtended24h ||
+            oddsJson.diagnostics?.windowExtended24h ||
+            tomorrowCount > 0
+        ),
+        matchesApi: matchesJson.diagnostics,
+        oddsApi: oddsJson.diagnostics,
+      },
+    };
+  }, [rawMarket, state.settings.timezone, customOddsOverrides]);
+
+  // Resolve slip selections dynamically from evaluated matches so custom Betano odds stay in sync
+  const slipSelections = useMemo<EvaluatedSelection[]>(() => {
+    if (slipSelectionIds.length === 0) return [];
+    const lookup = new Map<string, EvaluatedSelection>();
+    for (const m of marketData.matches) {
+      for (const s of m.selections) {
+        lookup.set(s.selectionId, s);
+      }
+    }
+    return slipSelectionIds
+      .map((id) => lookup.get(id))
+      .filter((s): s is EvaluatedSelection => Boolean(s));
+  }, [slipSelectionIds, marketData.matches]);
+
+  const setCustomOdds = useCallback(
+    (selectionId: string, odds: number | null) => {
+      setCustomOddsOverrides((prev) => {
+        const next = { ...prev };
+        if (odds === null || !Number.isFinite(odds) || odds <= 1.02) {
+          delete next[selectionId];
+        } else {
+          next[selectionId] = Number(odds.toFixed(2));
+        }
+        return next;
+      });
+    },
+    []
+  );
 
   const activeBalance = state.settings.isSimulationMode
     ? state.settings.paperBalance
@@ -705,15 +763,16 @@ export function BetStoreProvider({ children }: { children: React.ReactNode }) {
 
   const toggleSlipSelection = useCallback(
     (selection: EvaluatedSelection) => {
-      setSlipSelections((prev) => {
-        const exists = prev.some((s) => s.selectionId === selection.selectionId);
-        if (exists) {
+      setSlipSelectionIds((prev) => {
+        if (prev.includes(selection.selectionId)) {
           showToast("Selección quitada de la calculadora");
-          return prev.filter((s) => s.selectionId !== selection.selectionId);
+          return prev.filter((id) => id !== selection.selectionId);
         }
-        const withoutSameMatch = prev.filter((s) => s.matchId !== selection.matchId);
+        // Replace existing pick from the same match
+        const matchPrefix = `${selection.matchId}:`;
+        const withoutSameMatch = prev.filter((id) => !id.startsWith(matchPrefix));
         showToast("Añadida a la Calculadora de Combinadas");
-        return [...withoutSameMatch, selection];
+        return [...withoutSameMatch, selection.selectionId];
       });
     },
     [showToast]
@@ -721,14 +780,14 @@ export function BetStoreProvider({ children }: { children: React.ReactNode }) {
 
   const loadSelectionsIntoSlip = useCallback(
     (selections: EvaluatedSelection[]) => {
-      setSlipSelections(selections);
+      setSlipSelectionIds(selections.map((s) => s.selectionId));
       showToast("Ticket cargado en la calculadora");
     },
     [showToast]
   );
 
   const clearSlip = useCallback(() => {
-    setSlipSelections([]);
+    setSlipSelectionIds([]);
   }, []);
 
   const value = useMemo<BetStoreContextValue>(
@@ -742,6 +801,7 @@ export function BetStoreProvider({ children }: { children: React.ReactNode }) {
       dailyStatus,
       marketData,
       slipSelections,
+      customOddsOverrides,
       toastMessage,
       clearToast,
       showToast,
@@ -750,6 +810,7 @@ export function BetStoreProvider({ children }: { children: React.ReactNode }) {
       updateStopLimits,
       toggleSimulationMode,
       toggleIncludeReferenceOdds,
+      setCustomOdds,
       resetPaperAccount,
       completeOnboarding,
       recordTicketBet,
@@ -771,6 +832,7 @@ export function BetStoreProvider({ children }: { children: React.ReactNode }) {
       dailyStatus,
       marketData,
       slipSelections,
+      customOddsOverrides,
       toastMessage,
       clearToast,
       showToast,
@@ -779,6 +841,7 @@ export function BetStoreProvider({ children }: { children: React.ReactNode }) {
       updateStopLimits,
       toggleSimulationMode,
       toggleIncludeReferenceOdds,
+      setCustomOdds,
       resetPaperAccount,
       completeOnboarding,
       recordTicketBet,

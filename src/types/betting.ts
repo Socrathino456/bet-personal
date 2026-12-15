@@ -2,9 +2,20 @@ export type Currency = "PEN" | "USD";
 
 export type RiskProfile = "conservador" | "moderado" | "agresivo";
 
-export type SportType = "football" | "basketball";
+/** Strict priority order: 1. football, 2. basketball (NBA), 3. other */
+export type SportType = "football" | "basketball" | "other";
 
-export type MarketType = "h2h" | "totals" | "spreads";
+export type MarketType =
+  | "h2h"
+  | "double_chance"
+  | "totals"
+  | "btts"
+  | "spreads"
+  | "corners"
+  | "cards"
+  | "shots_on_target";
+
+export type MarketCategory = "principal" | "goals_btts" | "specials";
 
 export type MatchStatus = "scheduled" | "live" | "finished";
 
@@ -28,6 +39,12 @@ export interface TeamRecentStats {
   avgConceded: number;
   /** Recent goal/point differential trend */
   powerIndex: number;
+  /** Optional football special averages (corners, cards, shots on target) */
+  avgCornersFor?: number;
+  avgCornersAgainst?: number;
+  avgCards?: number;
+  avgShotsOnTargetFor?: number;
+  avgShotsOnTargetAgainst?: number;
 }
 
 export interface HeadToHeadSummary {
@@ -44,12 +61,34 @@ export interface MatchStats {
   h2h: HeadToHeadSummary;
 }
 
+export interface BetanoOutcome {
+  selectionId: string;
+  matchId: string;
+  marketType: MarketType;
+  category?: MarketCategory;
+  label: string;
+  shortLabel: string;
+  side: "home" | "away" | "draw" | "over" | "under" | "yes" | "no" | "1x" | "x2" | "12";
+  point?: number;
+  odds: number;
+  bookmaker: string;
+  oddsSource?: "betano" | "reference";
+  bookmakerLabel?: string;
+  /** True when projected statistically without live bookmaker odd (user verifies/edits in Betano app) */
+  isSpecialEstimate?: boolean;
+  /** Minimum decimal odd required for positive expected value */
+  minProfitableOdds?: number;
+  /** Concise statistical projection label (e.g. "Proy. 10.2 córners") */
+  statProjection?: string;
+}
+
 export interface MatchItem {
   id: string;
   externalId: string;
   sport: SportType;
   league: string;
   leagueCountry: string;
+  leaguePriority?: number;
   homeTeam: string;
   awayTeam: string;
   commenceTime: string;
@@ -57,20 +96,8 @@ export interface MatchItem {
   stats: MatchStats;
   statsSource?: StatsSourceType;
   dayLabel?: MatchDayLabel;
-}
-
-export interface BetanoOutcome {
-  selectionId: string;
-  matchId: string;
-  marketType: MarketType;
-  label: string;
-  shortLabel: string;
-  side: "home" | "away" | "draw" | "over" | "under";
-  point?: number;
-  odds: number;
-  bookmaker: string;
-  oddsSource?: "betano" | "reference";
-  bookmakerLabel?: string;
+  /** Extra real odds (BTTS, Double Chance, Corners, Cards) fetched from API-Football when available */
+  extraOdds?: BetanoOutcome[];
 }
 
 export interface BetanoOddsEntry {
@@ -85,10 +112,12 @@ export interface BetanoOddsEntry {
   sport?: SportType;
   league?: string;
   leagueCountry?: string;
+  leaguePriority?: number;
   commenceTime?: string;
 }
 
 export interface EvaluatedSelection extends BetanoOutcome {
+  category: MarketCategory;
   matchLabel: string;
   homeTeam: string;
   awayTeam: string;
@@ -103,9 +132,12 @@ export interface EvaluatedSelection extends BetanoOutcome {
   edge: number;
   expectedValue: number;
   isValueBet: boolean;
-  selectionTag: "value_ev" | "high_prob" | "standard";
+  selectionTag: "value_ev" | "high_prob" | "special_verify" | "standard";
   confidenceScore: number;
   reasoning: string;
+  isSpecialEstimate: boolean;
+  minProfitableOdds: number;
+  hasCustomOddsOverride?: boolean;
 }
 
 export interface MatchWithAnalysis extends MatchItem {
@@ -219,6 +251,7 @@ export interface ApiDiagnostics {
   tomorrowCount?: number;
   betanoCount?: number;
   referenceCount?: number;
+  specialOddsEnriched?: number;
 }
 
 export interface MatchesApiResponse {

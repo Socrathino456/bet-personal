@@ -1,6 +1,7 @@
 import type {
   EvaluatedSelection,
   GeneratedTicket,
+  MarketType,
   MatchWithAnalysis,
   RiskConfig,
   RiskProfile,
@@ -84,10 +85,6 @@ export function computeBankrollMetrics(
   };
 }
 
-/**
- * Computes Fractional Kelly fraction: f = multiplier * max(0, (b*p - q) / b),
- * where b = odds - 1 and q = 1 - p.
- */
 export function computeFractionalKelly(
   estimatedProb: number,
   odds: number,
@@ -103,16 +100,48 @@ export function computeFractionalKelly(
 }
 
 /**
- * Picks top selections ensuring at most one selection per match to avoid correlated legs.
+ * Picks selections across distinct matches while encouraging varied market types
+ * (so tickets don't repeat only 1X2 winner picks).
  */
-function pickUniqueMatchSelections(
+function pickDiverseMatchSelections(
   candidates: EvaluatedSelection[],
   count: number,
+  preferredMarketsOrder: MarketType[] = [],
   excludedSelectionIds: Set<string> = new Set()
 ): EvaluatedSelection[] {
   const picked: EvaluatedSelection[] = [];
   const usedMatches = new Set<string>();
+  const usedMarketCounts = new Map<MarketType, number>();
 
+  // First pass: satisfy preferred market slots in order
+  for (const preferredMarket of preferredMarketsOrder) {
+    if (picked.length >= count) break;
+    const found = candidates.find(
+      (c) =>
+        c.marketType === preferredMarket &&
+        !excludedSelectionIds.has(c.selectionId) &&
+        !usedMatches.has(c.matchId)
+    );
+    if (found) {
+      picked.push(found);
+      usedMatches.add(found.matchId);
+      usedMarketCounts.set(found.marketType, (usedMarketCounts.get(found.marketType) ?? 0) + 1);
+    }
+  }
+
+  // Second pass: prefer unseen market types to avoid repetitive 1X2 tickets
+  for (const item of candidates) {
+    if (picked.length >= count) break;
+    if (excludedSelectionIds.has(item.selectionId)) continue;
+    if (usedMatches.has(item.matchId)) continue;
+    const seenCount = usedMarketCounts.get(item.marketType) ?? 0;
+    if (seenCount >= 1) continue;
+    picked.push(item);
+    usedMatches.add(item.matchId);
+    usedMarketCounts.set(item.marketType, seenCount + 1);
+  }
+
+  // Third pass: fill any remaining slots with best unique-match picks
   for (const item of candidates) {
     if (picked.length >= count) break;
     if (excludedSelectionIds.has(item.selectionId)) continue;
@@ -125,7 +154,6 @@ function pickUniqueMatchSelections(
 }
 
 export interface TicketGenerationOptions {
-  /** When true (default), includes both direct Betano odds and Market Reference consensus odds */
   includeReferenceOdds?: boolean;
 }
 
@@ -140,10 +168,10 @@ export interface TicketGenerationResult {
 }
 
 /**
- * Generates ready-to-play tickets (A: Safe Singles, B: Balanced Parlay, C: Value/High Return)
- * using Fractional Kelly sizing while respecting the daily bankroll cap.
- * Guarantees ticket generation whenever >= 1 match has odds available, with a smart
- * "Alta Probabilidad" fallback when no markets cross a strict EV+ threshold.
+ * Generates 3 diverse tickets prioritizing 1. Football -> 2. NBA (never letting "Other" displace them):
+ * - Ticket A: Seguras / Base (Double Chance, Over 1.5 goals, NBA Totals, solid favorites)
+ * - Ticket B: Combinada Variada (2-3 uncorrelated legs mixing distinct market types)
+ * - Ticket C: Especiales / Valor (EV+ or best projection in BTTS, Over 2.5, Corners, Cards, Shots on Target)
  */
 export function generateDailyTickets(
   analyzedMatches: MatchWithAnalysis[],
@@ -156,8 +184,15 @@ export function generateDailyTickets(
   const budget = computeBankrollMetrics(balance, riskProfile, stakedToday);
   const { riskConfig, remainingDailyCap } = budget;
 
-  const betanoMatches = analyzedMatches.filter((m) => m.oddsSource === "betano" && m.hasOdds);
-  const referenceMatches = analyzedMatches.filter(
+  // Strict Priority: use Football + NBA first; only fall back to "other" if Football+NBA have 0 odds
+  const primaryMatches = analyzedMatches.filter(
+    (m) => m.sport === "football" || m.sport === "basketball"
+  );
+  const poolMatches =
+    primaryMatches.some((m) => m.hasOdds) ? primaryMatches : analyzedMatches;
+
+  const betanoMatches = poolMatches.filter((m) => m.oddsSource === "betano" && m.hasOdds);
+  const referenceMatches = poolMatches.filter(
     (m) => m.oddsSource === "reference" && m.hasOdds
   );
 
@@ -165,9 +200,10 @@ export function generateDailyTickets(
     ? [...betanoMatches, ...referenceMatches]
     : betanoMatches;
 
-  const availableSelections = eligibleMatches.flatMap((m) => m.selections);
+  const allSelections = eligibleMatches.flatMap((m) => m.selections);
+  const liveOddsSelections = allSelections.filter((s) => !s.isSpecialEstimate);
 
-  if (availableSelections.length === 0 || balance <= 0) {
+  if (allSelections.length === 0 || balance <= 0) {
     return {
       tickets: [],
       totalAllocatedStake: 0,
@@ -179,38 +215,87 @@ export function generateDailyTickets(
     };
   }
 
-  // Prefer Betano direct slightly over reference when scores are tied
-  const sourceBonus = (s: EvaluatedSelection) => (s.oddsSource === "betano" ? 0.015 : 0);
+  // Weight Football highest (Priority 1), then NBA (Priority 2), plus slight Betano direct bonus
+  const priorityScoreBonus = (s: EvaluatedSelection) => {
+    const sportBonus = s.sport === "football" ? 0.045 : s.sport === "basketball" ? 0.02 : -0.05;
+    const bookBonus = s.oddsSource === "betano" ? 0.015 : 0;
+    return sportBonus + bookBonus;
+  };
 
-  const hasStrictValueBets = availableSelections.some((s) => s.isValueBet);
+  const hasStrictValueBets = liveOddsSelections.some((s) => s.isValueBet);
   const effectiveBudget = remainingDailyCap > 0 ? remainingDailyCap : budget.dailyCap;
 
-  const ticketABudgetMax = effectiveBudget * 0.52;
-  const ticketBBudgetMax = effectiveBudget * 0.28;
+  const ticketABudgetMax = effectiveBudget * 0.5;
+  const ticketBBudgetMax = effectiveBudget * 0.3;
   const ticketCBudgetMax = effectiveBudget * 0.2;
 
   const tickets: GeneratedTicket[] = [];
+  const basePool = liveOddsSelections.length > 0 ? liveOddsSelections : allSelections;
 
   // ---------------------------------------------------------------------------
-  // TICKET A — Seguras (Simples): 1 to 3 highest-probability single bets
+  // TICKET A — Seguras / Base (Fútbol + NBA): Double Chance, Over 1.5, NBA Totals, solid anchors
   // ---------------------------------------------------------------------------
-  const safePool = [...availableSelections]
-    .filter((s) => s.odds >= 1.15 && s.odds <= 2.3)
+  const safePool = [...basePool]
+    .filter((s) => s.odds >= 1.14 && s.odds <= 2.15 && s.estimatedProb >= 0.55)
     .sort((a, b) => {
+      // Bonus for high-safety non-1X2 markets (Double Chance, Over 1.5 / Under 3.5, NBA Totals)
+      const safeMarketBonus = (s: EvaluatedSelection) => {
+        if (s.marketType === "double_chance") return 0.06;
+        if (s.marketType === "totals" && (s.point === 1.5 || s.point === 3.5 || s.sport === "basketball")) {
+          return 0.05;
+        }
+        return 0;
+      };
       const scoreA =
-        a.estimatedProb * 1.2 + Math.max(-0.06, a.expectedValue) * 0.85 + sourceBonus(a);
+        a.estimatedProb * 1.18 +
+        Math.max(-0.06, a.expectedValue) * 0.75 +
+        priorityScoreBonus(a) +
+        safeMarketBonus(a);
       const scoreB =
-        b.estimatedProb * 1.2 + Math.max(-0.06, b.expectedValue) * 0.85 + sourceBonus(b);
+        b.estimatedProb * 1.18 +
+        Math.max(-0.06, b.expectedValue) * 0.75 +
+        priorityScoreBonus(b) +
+        safeMarketBonus(b);
       return scoreB - scoreA;
     });
 
-  const safePicks =
-    safePool.length > 0
-      ? pickUniqueMatchSelections(safePool, Math.min(3, eligibleMatches.length))
-      : pickUniqueMatchSelections(
-          [...availableSelections].sort((a, b) => b.estimatedProb - a.estimatedProb),
-          Math.min(3, eligibleMatches.length)
-        );
+  const targetSafeCount = Math.min(3, eligibleMatches.length);
+  const safeCandidates = safePool.length > 0 ? safePool : [...basePool].sort((a, b) => b.estimatedProb - a.estimatedProb);
+
+  // Build Ticket A mixing Football (Double Chance / Totals / Favorite) + 1 NBA pick if available
+  const safePicks: EvaluatedSelection[] = [];
+  const usedSafeMatches = new Set<string>();
+
+  const footballSafe = safeCandidates.filter((s) => s.sport === "football");
+  const nbaSafe = safeCandidates.filter((s) => s.sport === "basketball");
+
+  const footballPickedA = pickDiverseMatchSelections(
+    footballSafe,
+    nbaSafe.length > 0 && targetSafeCount >= 2 ? targetSafeCount - 1 : targetSafeCount,
+    ["double_chance", "totals", "h2h"]
+  );
+  footballPickedA.forEach((p) => {
+    safePicks.push(p);
+    usedSafeMatches.add(p.matchId);
+  });
+
+  if (safePicks.length < targetSafeCount && nbaSafe.length > 0) {
+    const nbaPick =
+      nbaSafe.find((s) => s.marketType === "totals" && !usedSafeMatches.has(s.matchId)) ??
+      nbaSafe.find((s) => !usedSafeMatches.has(s.matchId));
+    if (nbaPick) {
+      safePicks.push(nbaPick);
+      usedSafeMatches.add(nbaPick.matchId);
+    }
+  }
+
+  // Fill any remaining slots
+  for (const c of safeCandidates) {
+    if (safePicks.length >= targetSafeCount) break;
+    if (usedSafeMatches.has(c.matchId)) continue;
+    safePicks.push(c);
+    usedSafeMatches.add(c.matchId);
+  }
 
   if (safePicks.length > 0) {
     const isFallbackA = !safePicks.some((p) => p.isValueBet);
@@ -222,7 +307,7 @@ export function generateDailyTickets(
         riskConfig.kellyMultiplier,
         riskConfig.maxSingleStakePct
       );
-      const appliedFraction = kellyF > 0 ? kellyF : riskConfig.baseUnitPct * 0.7;
+      const appliedFraction = kellyF > 0 ? kellyF : riskConfig.baseUnitPct * 0.72;
       const rawStake = balance * appliedFraction;
       return { sel, appliedFraction, rawStake };
     });
@@ -262,8 +347,8 @@ export function generateDailyTickets(
       id: "ticket-a-safe-singles",
       code: "A",
       type: "safe_singles",
-      title: "Ticket A — Seguras (Simples)",
-      subtitle: `${safePicks.length} ${safePicks.length === 1 ? "apuesta individual" : "apuestas individuales"} de mayor probabilidad`,
+      title: "Ticket A — Seguras / Base",
+      subtitle: `${safePicks.length} simples (Doble Op., Goles, Totales NBA y favoritos)`,
       selections: safePicks,
       singleAllocations,
       combinedOdds: weightedAvgOddsA,
@@ -276,36 +361,96 @@ export function generateDailyTickets(
         balance > 0 ? Math.round((totalStakeA / balance) * 1000) / 10 : 0,
       fallbackMode: isFallbackA,
       tagLabel: isFallbackA ? "Alta Probabilidad" : "Value EV+",
-      rationale: isFallbackA
-        ? "Selecciones de mayor probabilidad real y menor margen de casa (no-vig) para operar con disciplina cuando el mercado está muy eficiente."
-        : "Diseñado para proteger el bankroll: apuestas simples independientes que evitan el riesgo de perder todo por un solo partido.",
+      rationale:
+        "Prioriza Fútbol y NBA usando mercados de alta probabilidad (Doble Oportunidad, goles o totales) para cuidar el bankroll sin depender solo de 1X2.",
     });
   }
 
   // ---------------------------------------------------------------------------
-  // TICKET B — Combinada Balanceada: 1 parlay of 2-3 uncorrelated selections
+  // TICKET B — Combinada Variada (2 a 3 selecciones mezclando distintos mercados)
   // ---------------------------------------------------------------------------
   if (eligibleMatches.length >= 2) {
-    const parlayPool = [...availableSelections]
-      .filter((s) => s.odds >= 1.25 && s.odds <= 2.35)
+    const parlayCandidates = [...basePool]
+      .filter((s) => s.odds >= 1.24 && s.odds <= 2.35 && s.estimatedProb >= 0.48)
       .sort((a, b) => {
         const scoreA =
-          a.estimatedProb * 0.95 + Math.max(-0.07, a.expectedValue) * 1.0 + sourceBonus(a);
+          a.estimatedProb * 0.92 + Math.max(-0.07, a.expectedValue) * 1.0 + priorityScoreBonus(a);
         const scoreB =
-          b.estimatedProb * 0.95 + Math.max(-0.07, b.expectedValue) * 1.0 + sourceBonus(b);
+          b.estimatedProb * 0.92 + Math.max(-0.07, b.expectedValue) * 1.0 + priorityScoreBonus(b);
         return scoreB - scoreA;
       });
 
-    const parlayPicks = pickUniqueMatchSelections(
-      parlayPool.length >= 2
-        ? parlayPool
-        : [...availableSelections].sort((a, b) => b.estimatedProb - a.estimatedProb),
-      Math.min(3, eligibleMatches.length)
+    const effectiveParlayPool =
+      parlayCandidates.length >= 2
+        ? parlayCandidates
+        : [...basePool].sort((a, b) => b.estimatedProb - a.estimatedProb);
+
+    const parlayPicks: EvaluatedSelection[] = [];
+    const usedParlayMatches = new Set<string>();
+    const usedParlayMarkets = new Set<MarketType>();
+
+    // Leg 1: Football Goals or BTTS
+    const goalsOrBttsLeg = effectiveParlayPool.find(
+      (s) =>
+        s.sport === "football" &&
+        (s.marketType === "totals" || s.marketType === "btts") &&
+        !usedParlayMatches.has(s.matchId)
     );
+    if (goalsOrBttsLeg) {
+      parlayPicks.push(goalsOrBttsLeg);
+      usedParlayMatches.add(goalsOrBttsLeg.matchId);
+      usedParlayMarkets.add(goalsOrBttsLeg.marketType);
+    }
+
+    // Leg 2: Football Double Chance or H2H (different match & different market type)
+    const resultOrDcLeg = effectiveParlayPool.find(
+      (s) =>
+        s.sport === "football" &&
+        (s.marketType === "double_chance" || s.marketType === "h2h") &&
+        !usedParlayMatches.has(s.matchId) &&
+        !usedParlayMarkets.has(s.marketType)
+    );
+    if (resultOrDcLeg) {
+      parlayPicks.push(resultOrDcLeg);
+      usedParlayMatches.add(resultOrDcLeg.matchId);
+      usedParlayMarkets.add(resultOrDcLeg.marketType);
+    }
+
+    // Leg 3: Corners/Cards with real odds OR NBA (Spread / Totals / ML)
+    const thirdDiverseLeg =
+      effectiveParlayPool.find(
+        (s) =>
+          (s.marketType === "corners" || s.marketType === "cards") &&
+          !usedParlayMatches.has(s.matchId)
+      ) ??
+      effectiveParlayPool.find(
+        (s) =>
+          s.sport === "basketball" &&
+          (s.marketType === "spreads" || s.marketType === "totals" || s.marketType === "h2h") &&
+          !usedParlayMatches.has(s.matchId)
+      ) ??
+      effectiveParlayPool.find(
+        (s) => !usedParlayMatches.has(s.matchId) && !usedParlayMarkets.has(s.marketType)
+      ) ??
+      effectiveParlayPool.find((s) => !usedParlayMatches.has(s.matchId));
+
+    if (thirdDiverseLeg && parlayPicks.length < 3) {
+      parlayPicks.push(thirdDiverseLeg);
+      usedParlayMatches.add(thirdDiverseLeg.matchId);
+      usedParlayMarkets.add(thirdDiverseLeg.marketType);
+    }
+
+    // Fill up to 2 legs minimum if needed
+    for (const c of effectiveParlayPool) {
+      if (parlayPicks.length >= Math.min(3, eligibleMatches.length)) break;
+      if (usedParlayMatches.has(c.matchId)) continue;
+      parlayPicks.push(c);
+      usedParlayMatches.add(c.matchId);
+    }
 
     const trimmedParlayPicks =
       parlayPicks.length === 3 &&
-      parlayPicks.reduce((acc, s) => acc * s.odds, 1) > 5.5
+      parlayPicks.reduce((acc, s) => acc * s.odds, 1) > 6.2
         ? parlayPicks.slice(0, 2)
         : parlayPicks;
 
@@ -339,8 +484,8 @@ export function generateDailyTickets(
         id: "ticket-b-balanced-parlay",
         code: "B",
         type: "balanced_parlay",
-        title: "Ticket B — Combinada Balanceada",
-        subtitle: `Parlay de ${trimmedParlayPicks.length} selecciones con riesgo controlado`,
+        title: "Ticket B — Combinada Variada",
+        subtitle: `Parlay de ${trimmedParlayPicks.length} mercados distintos sin correlación`,
         selections: trimmedParlayPicks,
         combinedOdds: combinedOddsB,
         stake: stakeB,
@@ -351,41 +496,67 @@ export function generateDailyTickets(
         kellyFractionUsed: balance > 0 ? Math.round((stakeB / balance) * 1000) / 10 : 0,
         fallbackMode: isFallbackB,
         tagLabel: isFallbackB ? "Alta Probabilidad" : "Value EV+",
-        rationale: isFallbackB
-          ? "Combinada armada con los favoritos más sólidos y menor overround del mercado actual en partidos sin correlación."
-          : "Combina selecciones sin correlación entre distintos partidos para multiplicar la cuota manteniendo probabilidad conjunta saludable.",
+        rationale:
+          "Combina distintos tipos de mercado (Goles/BTTS + Doble Oportunidad/Resultado + NBA o Especiales) en partidos independientes para diversificar riesgo.",
       });
     }
   }
 
   // ---------------------------------------------------------------------------
-  // TICKET C — Valor / Retorno Alto: 1 EV+ pick or best attractive-odds fallback
+  // TICKET C — Especiales / Valor (EV+): BTTS, Over 2.5, Córners, Tarjetas o Remates al arco
   // ---------------------------------------------------------------------------
   const usedInSafe = new Set(safePicks.map((s) => s.selectionId));
-  const strictValueHigh = [...availableSelections]
-    .filter((s) => s.isValueBet && s.odds >= 1.85)
+  const isSpecialValueMarket = (s: EvaluatedSelection) =>
+    s.marketType === "btts" ||
+    s.marketType === "corners" ||
+    s.marketType === "cards" ||
+    s.marketType === "shots_on_target" ||
+    (s.marketType === "totals" && s.sport === "football" && s.side === "over" && (s.point ?? 0) >= 2.5);
+
+  // 1. Live-odds EV+ in special/goals markets
+  const liveSpecialEv = [...liveOddsSelections]
+    .filter((s) => isSpecialValueMarket(s) && s.isValueBet)
     .sort((a, b) => b.expectedValue - a.expectedValue);
 
-  const attractiveFallback = [...availableSelections]
-    .filter((s) => s.odds >= 1.65 && s.odds <= 3.4)
-    .sort((a, b) => {
-      // Maximize probability + lowest house margin (closest EV to 0+)
-      const scoreA = a.estimatedProb * 0.65 + a.expectedValue * 1.4 + sourceBonus(a);
-      const scoreB = b.estimatedProb * 0.65 + b.expectedValue * 1.4 + sourceBonus(b);
-      return scoreB - scoreA;
-    });
+  // 2. Live-odds strong candidate in special/goals markets (BTTS, Over 2.5, Corners, Cards)
+  const liveSpecialStrong = [...liveOddsSelections]
+    .filter((s) => isSpecialValueMarket(s) && s.odds >= 1.55)
+    .sort(
+      (a, b) =>
+        b.estimatedProb * 0.7 +
+        b.expectedValue * 1.3 +
+        priorityScoreBonus(b) -
+        (a.estimatedProb * 0.7 + a.expectedValue * 1.3 + priorityScoreBonus(a))
+    );
 
-  const anyRemaining = [...availableSelections].sort(
-    (a, b) => b.expectedValue - a.expectedValue || b.estimatedProb - a.estimatedProb
-  );
+  // 3. Statistical Special Estimate (Corners +8.5, Cards +3.5/+4.5, Shots on Target +7.5/+8.5, BTTS)
+  const projectedSpecialStrong = [...allSelections]
+    .filter(
+      (s) =>
+        s.sport === "football" &&
+        s.isSpecialEstimate &&
+        (s.marketType === "corners" ||
+          s.marketType === "cards" ||
+          s.marketType === "shots_on_target" ||
+          s.marketType === "btts") &&
+        s.estimatedProb >= 0.54
+    )
+    .sort((a, b) => b.estimatedProb - a.estimatedProb);
+
+  // 4. General EV+ or best remaining pick
+  const generalFallback = [...basePool]
+    .filter((s) => s.odds >= 1.65)
+    .sort((a, b) => b.expectedValue - a.expectedValue || b.estimatedProb - a.estimatedProb);
 
   const valuePick =
-    strictValueHigh.find((s) => !usedInSafe.has(s.selectionId)) ??
-    strictValueHigh[0] ??
-    attractiveFallback.find((s) => !usedInSafe.has(s.selectionId)) ??
-    attractiveFallback[0] ??
-    anyRemaining.find((s) => !usedInSafe.has(s.selectionId)) ??
-    anyRemaining[0];
+    liveSpecialEv.find((s) => !usedInSafe.has(s.selectionId)) ??
+    liveSpecialEv[0] ??
+    liveSpecialStrong.find((s) => !usedInSafe.has(s.selectionId)) ??
+    liveSpecialStrong[0] ??
+    projectedSpecialStrong[0] ??
+    generalFallback.find((s) => !usedInSafe.has(s.selectionId)) ??
+    generalFallback[0] ??
+    basePool[0];
 
   if (valuePick) {
     const isFallbackC = !valuePick.isValueBet;
@@ -399,7 +570,7 @@ export function generateDailyTickets(
     const targetStakeC =
       kellyValue > 0
         ? Math.min(ticketCBudgetMax, balance * kellyValue)
-        : Math.min(ticketCBudgetMax, balance * riskConfig.baseUnitPct * 0.5);
+        : Math.min(ticketCBudgetMax, balance * riskConfig.baseUnitPct * 0.55);
 
     const stakeC = Math.max(1, roundMoney(targetStakeC));
     const potentialReturnC = roundMoney(stakeC * valuePick.odds);
@@ -409,12 +580,10 @@ export function generateDailyTickets(
       id: "ticket-c-value-high-return",
       code: "C",
       type: "value_high_return",
-      title: isFallbackC
-        ? "Ticket C — Retorno Controlado"
-        : "Ticket C — Valor / Retorno Alto",
-      subtitle: isFallbackC
-        ? "Mejor relación cuota / probabilidad real disponible hoy"
-        : "Selección EV+ con mayor margen matemático",
+      title: "Ticket C — Especiales / Valor",
+      subtitle: valuePick.isSpecialEstimate
+        ? `Proyección estadística · Entrar en Betano si paga ≥ ${valuePick.minProfitableOdds.toFixed(2)}`
+        : "Valor matemático en BTTS, Goles +2.5, Córners, Tarjetas o Remates",
       selections: [valuePick],
       combinedOdds: valuePick.odds,
       stake: stakeC,
@@ -424,14 +593,18 @@ export function generateDailyTickets(
       expectedValuePct: Math.round(valuePick.expectedValue * 1000) / 10,
       kellyFractionUsed: balance > 0 ? Math.round((stakeC / balance) * 1000) / 10 : 0,
       fallbackMode: isFallbackC,
-      tagLabel: isFallbackC ? "Alta Probabilidad" : "Value EV+",
-      rationale: isFallbackC
-        ? "Sin desfase EV+ estricto en este corte: se selecciona la cuota de mayor eficiencia (menor margen de casa) con stake reducido."
-        : "Stake reducido por Criterio de Kelly fraccionado: captura asimetría donde nuestra probabilidad real supera claramente a la cuota del mercado.",
+      tagLabel: valuePick.isSpecialEstimate
+        ? "Especial · Verificar en Betano"
+        : isFallbackC
+          ? "Alta Probabilidad"
+          : "Value EV+",
+      rationale: valuePick.isSpecialEstimate
+        ? "Proyección Poisson en mercado estadístico especial. Ingresa la cuota real que ves en Betano arriba para recalcular tu ganancia exacta."
+        : "Stake controlado enfocado en mercados de goles y estadísticas donde Betano suele dejar mayor margen de valor que en 1X2.",
     });
   }
 
-  // Final daily cap guard across all generated tickets
+  // Final daily cap guard
   const totalRawStake = tickets.reduce((sum, t) => sum + t.stake, 0);
   if (totalRawStake > effectiveBudget && effectiveBudget > 0) {
     const factor = effectiveBudget / totalRawStake;

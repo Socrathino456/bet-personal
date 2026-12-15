@@ -3,6 +3,7 @@ import {
   DEFAULT_TIMEZONE,
   getDateKeyInTimezone,
   getPeruDayLabel,
+  getSportPriorityRank,
   getTomorrowDateKeyInTimezone,
   isWithinPeruWindow,
   normalizeTeamName,
@@ -45,19 +46,51 @@ interface TheOddsApiEvent {
   bookmakers: TheOddsApiBookmaker[];
 }
 
-const SECONDARY_SPORT_KEYS = [
-  "basketball_nba",
+// Priority 1 Football leagues + national cups queried only if /upcoming returns few football fixtures
+const TOP_FOOTBALL_KEYS = [
   "soccer_epl",
   "soccer_spain_la_liga",
   "soccer_italy_serie_a",
   "soccer_germany_bundesliga",
+  "soccer_france_ligue_one",
   "soccer_uefa_champs_league",
+  "soccer_conmebol_copa_libertadores",
 ];
 
-function inferSportFromKey(sportKey: string): SportType | null {
+function inferSportFromKey(sportKey: string): SportType {
   if (sportKey.startsWith("soccer_")) return "football";
   if (sportKey.startsWith("basketball_")) return "basketball";
-  return null;
+  return "other";
+}
+
+function getOddsLeaguePriority(sportKey: string): number {
+  if (
+    [
+      "soccer_uefa_champs_league",
+      "soccer_uefa_europa_league",
+      "soccer_conmebol_copa_libertadores",
+      "soccer_epl",
+      "soccer_spain_la_liga",
+      "soccer_italy_serie_a",
+      "soccer_germany_bundesliga",
+      "soccer_france_ligue_one",
+    ].includes(sportKey)
+  ) {
+    return 1;
+  }
+  if (
+    sportKey.includes("copa") ||
+    sportKey.includes("cup") ||
+    sportKey.includes("brazil") ||
+    sportKey.includes("argentina") ||
+    sportKey.includes("peru")
+  ) {
+    return 2;
+  }
+  if (sportKey.startsWith("soccer_")) return 3;
+  if (sportKey === "basketball_nba") return 10;
+  if (sportKey.startsWith("basketball_")) return 12;
+  return 20;
 }
 
 function inferLeagueName(event: TheOddsApiEvent): string {
@@ -68,9 +101,10 @@ function inferLeagueName(event: TheOddsApiEvent): string {
   if (key === "soccer_spain_la_liga") return "LaLiga";
   if (key === "soccer_italy_serie_a") return "Serie A";
   if (key === "soccer_germany_bundesliga") return "Bundesliga";
+  if (key === "soccer_france_ligue_one") return "Ligue 1";
   if (key === "soccer_uefa_champs_league") return "UEFA Champions League";
   return key
-    .replace(/^(soccer|basketball)_/, "")
+    .replace(/^(soccer|basketball|icehockey|americanfootball|baseball|tennis)_/, "")
     .replace(/_/g, " ")
     .replace(/\b\w/g, (c) => c.toUpperCase());
 }
@@ -85,7 +119,8 @@ function mapSingleBookmakerOutcomes(
   const outcomes: BetanoOutcome[] = [];
   const normHome = normalizeTeamName(event.home_team);
   const normAway = normalizeTeamName(event.away_team);
-  const isBasketball = event.sport_key.startsWith("basketball_");
+  const sport = inferSportFromKey(event.sport_key);
+  const isBasketball = sport === "basketball";
 
   for (const market of bookmaker.markets) {
     if (market.key !== "h2h" && market.key !== "totals" && market.key !== "spreads") {
@@ -107,9 +142,9 @@ function mapSingleBookmakerOutcomes(
         const label =
           side === "draw"
             ? "Empate"
-            : isBasketball
-              ? `${o.name} ML`
-              : `${o.name} gana`;
+            : sport === "football"
+              ? `${o.name} gana`
+              : `${o.name} ML`;
         const shortLabel =
           side === "home"
             ? `1 · ${o.name.slice(0, 12)}`
@@ -121,6 +156,7 @@ function mapSingleBookmakerOutcomes(
           selectionId: `${matchId}:h2h:${side}`,
           matchId,
           marketType,
+          category: "principal",
           label,
           shortLabel,
           side,
@@ -133,12 +169,13 @@ function mapSingleBookmakerOutcomes(
         const isOver = o.name.toLowerCase().startsWith("over");
         const side = isOver ? "over" : "under";
         const point = typeof o.point === "number" ? o.point : isBasketball ? 220.5 : 2.5;
-        const unit = isBasketball ? "pts" : "goles";
+        const unit = isBasketball ? "pts" : sport === "football" ? "goles" : "pts";
 
         outcomes.push({
           selectionId: `${matchId}:totals:${side}:${point}`,
           matchId,
           marketType,
+          category: "goals_btts",
           label: `${isOver ? "Más" : "Menos"} de ${point} ${unit}`,
           shortLabel: `${isOver ? "Over" : "Under"} ${point}`,
           side,
@@ -158,6 +195,7 @@ function mapSingleBookmakerOutcomes(
           selectionId: `${matchId}:spreads:${side}:${formattedPoint}`,
           matchId,
           marketType,
+          category: "principal",
           label: `${o.name} ${formattedPoint}`,
           shortLabel: `${o.name.slice(0, 10)} ${formattedPoint}`,
           side,
@@ -175,8 +213,8 @@ function mapSingleBookmakerOutcomes(
 }
 
 /**
- * Computes consensus average reference odds across all available bookmakers (eu/us/uk)
- * when Betano is not directly listed on The Odds API for a given fixture.
+ * Computes consensus average reference odds across available bookmakers (eu/us/uk)
+ * for h2h, totals (modal line), and spreads (modal line) when Betano is not present.
  */
 function buildConsensusReferenceOutcomes(
   matchId: string,
@@ -199,7 +237,6 @@ function buildConsensusReferenceOutcomes(
 
   const lastUpdated = validBooks[0].last_update || new Date().toISOString();
 
-  // If only 1 bookmaker exists, map directly as reference
   if (validBooks.length === 1) {
     return {
       outcomes: mapSingleBookmakerOutcomes(matchId, event, validBooks[0], "reference", label),
@@ -210,8 +247,12 @@ function buildConsensusReferenceOutcomes(
 
   const normHome = normalizeTeamName(event.home_team);
   const normAway = normalizeTeamName(event.away_team);
-  const isBasketball = event.sport_key.startsWith("basketball_");
+  const sport = inferSportFromKey(event.sport_key);
+  const isBasketball = sport === "basketball";
   const outcomes: BetanoOutcome[] = [];
+
+  const avg = (arr: number[]) =>
+    arr.length > 0 ? Number((arr.reduce((s, v) => s + v, 0) / arr.length).toFixed(2)) : 0;
 
   // 1. H2H consensus average
   const h2hBuckets: Record<"home" | "away" | "draw", number[]> = {
@@ -232,15 +273,13 @@ function buildConsensusReferenceOutcomes(
     }
   }
 
-  const avg = (arr: number[]) =>
-    arr.length > 0 ? Number((arr.reduce((s, v) => s + v, 0) / arr.length).toFixed(2)) : 0;
-
   if (h2hBuckets.home.length > 0) {
     outcomes.push({
       selectionId: `${matchId}:h2h:home`,
       matchId,
       marketType: "h2h",
-      label: isBasketball ? `${event.home_team} ML` : `${event.home_team} gana`,
+      category: "principal",
+      label: sport === "football" ? `${event.home_team} gana` : `${event.home_team} ML`,
       shortLabel: `1 · ${event.home_team.slice(0, 12)}`,
       side: "home",
       odds: avg(h2hBuckets.home),
@@ -249,11 +288,12 @@ function buildConsensusReferenceOutcomes(
       bookmakerLabel: label,
     });
   }
-  if (h2hBuckets.draw.length > 0 && !isBasketball) {
+  if (h2hBuckets.draw.length > 0 && sport === "football") {
     outcomes.push({
       selectionId: `${matchId}:h2h:draw`,
       matchId,
       marketType: "h2h",
+      category: "principal",
       label: "Empate",
       shortLabel: "X · Empate",
       side: "draw",
@@ -268,7 +308,8 @@ function buildConsensusReferenceOutcomes(
       selectionId: `${matchId}:h2h:away`,
       matchId,
       marketType: "h2h",
-      label: isBasketball ? `${event.away_team} ML` : `${event.away_team} gana`,
+      category: "principal",
+      label: sport === "football" ? `${event.away_team} gana` : `${event.away_team} ML`,
       shortLabel: `2 · ${event.away_team.slice(0, 12)}`,
       side: "away",
       odds: avg(h2hBuckets.away),
@@ -278,7 +319,7 @@ function buildConsensusReferenceOutcomes(
     });
   }
 
-  // 2. Totals consensus average on the modal (most common) line across bookmakers
+  // 2. Totals consensus on modal line
   const totalsByLine = new Map<number, { over: number[]; under: number[] }>();
   for (const book of validBooks) {
     const totalsMarket = book.markets.find((m) => m.key === "totals");
@@ -293,42 +334,117 @@ function buildConsensusReferenceOutcomes(
     }
   }
 
-  let bestLine: number | null = null;
-  let bestLineCount = 0;
+  let bestTotalLine: number | null = null;
+  let bestTotalCount = 0;
   for (const [line, bucket] of totalsByLine.entries()) {
     const count = bucket.over.length + bucket.under.length;
-    if (count > bestLineCount && bucket.over.length > 0 && bucket.under.length > 0) {
-      bestLine = line;
-      bestLineCount = count;
+    if (count > bestTotalCount && bucket.over.length > 0 && bucket.under.length > 0) {
+      bestTotalLine = line;
+      bestTotalCount = count;
     }
   }
 
-  if (bestLine !== null) {
-    const bucket = totalsByLine.get(bestLine)!;
-    const unit = isBasketball ? "pts" : "goles";
+  if (bestTotalLine !== null) {
+    const bucket = totalsByLine.get(bestTotalLine)!;
+    const unit = isBasketball ? "pts" : sport === "football" ? "goles" : "pts";
     outcomes.push(
       {
-        selectionId: `${matchId}:totals:over:${bestLine}`,
+        selectionId: `${matchId}:totals:over:${bestTotalLine}`,
         matchId,
         marketType: "totals",
-        label: `Más de ${bestLine} ${unit}`,
-        shortLabel: `Over ${bestLine}`,
+        category: "goals_btts",
+        label: `Más de ${bestTotalLine} ${unit}`,
+        shortLabel: `Over ${bestTotalLine}`,
         side: "over",
-        point: bestLine,
+        point: bestTotalLine,
         odds: avg(bucket.over),
         bookmaker: "consensus",
         oddsSource: "reference",
         bookmakerLabel: label,
       },
       {
-        selectionId: `${matchId}:totals:under:${bestLine}`,
+        selectionId: `${matchId}:totals:under:${bestTotalLine}`,
         matchId,
         marketType: "totals",
-        label: `Menos de ${bestLine} ${unit}`,
-        shortLabel: `Under ${bestLine}`,
+        category: "goals_btts",
+        label: `Menos de ${bestTotalLine} ${unit}`,
+        shortLabel: `Under ${bestTotalLine}`,
         side: "under",
-        point: bestLine,
+        point: bestTotalLine,
         odds: avg(bucket.under),
+        bookmaker: "consensus",
+        oddsSource: "reference",
+        bookmakerLabel: label,
+      }
+    );
+  }
+
+  // 3. Spreads consensus on modal home spread line (especially valuable for NBA)
+  const spreadsByHomeLine = new Map<number, { home: number[]; away: number[] }>();
+  for (const book of validBooks) {
+    const spreadsMarket = book.markets.find((m) => m.key === "spreads");
+    if (!spreadsMarket) continue;
+    let homePrice = 0;
+    let awayPrice = 0;
+    let homePoint: number | null = null;
+    for (const o of spreadsMarket.outcomes) {
+      if (typeof o.price !== "number" || o.price <= 1.01 || typeof o.point !== "number") continue;
+      const normName = normalizeTeamName(o.name);
+      if (normName === normHome) {
+        homePrice = o.price;
+        homePoint = o.point;
+      } else if (normName === normAway) {
+        awayPrice = o.price;
+      }
+    }
+    if (homePoint !== null && homePrice > 1.01 && awayPrice > 1.01) {
+      const bucket = spreadsByHomeLine.get(homePoint) ?? { home: [], away: [] };
+      bucket.home.push(homePrice);
+      bucket.away.push(awayPrice);
+      spreadsByHomeLine.set(homePoint, bucket);
+    }
+  }
+
+  let bestSpreadPoint: number | null = null;
+  let bestSpreadCount = 0;
+  for (const [pt, bucket] of spreadsByHomeLine.entries()) {
+    const count = bucket.home.length;
+    if (count > bestSpreadCount) {
+      bestSpreadPoint = pt;
+      bestSpreadCount = count;
+    }
+  }
+
+  if (bestSpreadPoint !== null) {
+    const bucket = spreadsByHomeLine.get(bestSpreadPoint)!;
+    const awayPoint = Number((-bestSpreadPoint).toFixed(1));
+    const fmtHome = bestSpreadPoint > 0 ? `+${bestSpreadPoint}` : String(bestSpreadPoint);
+    const fmtAway = awayPoint > 0 ? `+${awayPoint}` : String(awayPoint);
+    outcomes.push(
+      {
+        selectionId: `${matchId}:spreads:home:${fmtHome}`,
+        matchId,
+        marketType: "spreads",
+        category: "principal",
+        label: `${event.home_team} ${fmtHome}`,
+        shortLabel: `${event.home_team.slice(0, 10)} ${fmtHome}`,
+        side: "home",
+        point: bestSpreadPoint,
+        odds: avg(bucket.home),
+        bookmaker: "consensus",
+        oddsSource: "reference",
+        bookmakerLabel: label,
+      },
+      {
+        selectionId: `${matchId}:spreads:away:${fmtAway}`,
+        matchId,
+        marketType: "spreads",
+        category: "principal",
+        label: `${event.away_team} ${fmtAway}`,
+        shortLabel: `${event.away_team.slice(0, 10)} ${fmtAway}`,
+        side: "away",
+        point: awayPoint,
+        odds: avg(bucket.away),
         bookmaker: "consensus",
         oddsSource: "reference",
         bookmakerLabel: label,
@@ -341,7 +457,8 @@ function buildConsensusReferenceOutcomes(
 
 async function fetchOddsSportEndpoint(
   sportKey: string,
-  oddsApiKey: string
+  oddsApiKey: string,
+  markets = "h2h,totals"
 ): Promise<{
   events: TheOddsApiEvent[];
   httpStatus: number;
@@ -351,12 +468,12 @@ async function fetchOddsSportEndpoint(
   const url = new URL(`https://api.the-odds-api.com/v4/sports/${sportKey}/odds/`);
   url.searchParams.set("apiKey", oddsApiKey);
   url.searchParams.set("regions", "eu,us,uk");
-  url.searchParams.set("markets", "h2h,totals");
+  url.searchParams.set("markets", markets);
   url.searchParams.set("oddsFormat", "decimal");
 
   const res = await fetch(url.toString(), {
-    // 15-minute server cache to protect free-tier quota
-    next: { revalidate: 900 },
+    // 30-minute server cache to strictly protect free-tier credits
+    next: { revalidate: 1800 },
   });
 
   const remainingQuota = res.headers.get("x-requests-remaining") ?? undefined;
@@ -420,16 +537,16 @@ export async function GET(request: NextRequest) {
     };
     return NextResponse.json(payload, {
       headers: {
-        "Cache-Control": "public, s-maxage=900, stale-while-revalidate=300",
+        "Cache-Control": "public, s-maxage=1800, stale-while-revalidate=600",
       },
     });
   }
 
   try {
-    // 1. Query /v4/sports/upcoming/odds (broad active slate across all leagues) + basketball_nba in parallel
+    // Priority 1 & 3 via /upcoming (h2h,totals) + Priority 2 NBA with h2h,spreads,totals
     const [upcomingRes, nbaRes] = await Promise.all([
-      fetchOddsSportEndpoint("upcoming", oddsApiKey),
-      fetchOddsSportEndpoint("basketball_nba", oddsApiKey),
+      fetchOddsSportEndpoint("upcoming", oddsApiKey, "h2h,totals"),
+      fetchOddsSportEndpoint("basketball_nba", oddsApiKey, "h2h,spreads,totals"),
     ]);
 
     let lastHttpStatus = upcomingRes.httpStatus;
@@ -437,62 +554,81 @@ export async function GET(request: NextRequest) {
     let errorDetail = upcomingRes.errorDetail ?? nbaRes.errorDetail;
 
     const eventMap = new Map<string, TheOddsApiEvent>();
-    for (const ev of [...upcomingRes.events, ...nbaRes.events]) {
-      if (!inferSportFromKey(ev.sport_key)) continue;
+    // Insert upcoming first, then NBA so NBA events carry full spreads+totals+h2h markets
+    for (const ev of upcomingRes.events) {
+      eventMap.set(ev.id, ev);
+    }
+    for (const ev of nbaRes.events) {
       eventMap.set(ev.id, ev);
     }
 
-    // 2. If upcoming returned few football matches (< 4), also query key top football leagues
+    // If upcoming returned fewer than 4 football fixtures, supplement with top European/LatAm football keys
     const currentFootballCount = Array.from(eventMap.values()).filter((e) =>
       e.sport_key.startsWith("soccer_")
     ).length;
 
-    if (currentFootballCount < 4 && upcomingRes.httpStatus !== 401 && upcomingRes.httpStatus !== 429) {
-      const extraKeys = SECONDARY_SPORT_KEYS.filter((k) => k !== "basketball_nba");
+    if (
+      currentFootballCount < 4 &&
+      upcomingRes.httpStatus !== 401 &&
+      upcomingRes.httpStatus !== 429
+    ) {
       const extraResults = await Promise.all(
-        extraKeys.map((k) => fetchOddsSportEndpoint(k, oddsApiKey))
+        TOP_FOOTBALL_KEYS.map((k) => fetchOddsSportEndpoint(k, oddsApiKey, "h2h,totals"))
       );
       for (const r of extraResults) {
         if (r.remainingQuota) remainingQuota = r.remainingQuota;
         for (const ev of r.events) {
-          if (inferSportFromKey(ev.sport_key)) {
-            eventMap.set(ev.id, ev);
-          }
+          eventMap.set(ev.id, ev);
         }
       }
     }
 
-    const allSupportedEvents = Array.from(eventMap.values());
+    const allEvents = Array.from(eventMap.values());
 
-    // Filter to Peru today first; if < 3 remain today in Peru, automatically include next 24h (up to 36h fallback if very sparse)
-    const todayEvents = allSupportedEvents.filter(
+    // Priority filter: keep today in America/Lima; if < 3 Football+NBA remain today, expand to next 24h
+    const todayPrimaryEvents = allEvents.filter((ev) => {
+      const sport = inferSportFromKey(ev.sport_key);
+      return (
+        (sport === "football" || sport === "basketball") &&
+        getDateKeyInTimezone(new Date(ev.commence_time), tzParam) === todayLima &&
+        new Date(ev.commence_time).getTime() >= now.getTime() - 2 * 60 * 60 * 1000
+      );
+    });
+
+    const todayAllEvents = allEvents.filter(
       (ev) =>
         getDateKeyInTimezone(new Date(ev.commence_time), tzParam) === todayLima &&
         new Date(ev.commence_time).getTime() >= now.getTime() - 2 * 60 * 60 * 1000
     );
 
     let windowExtended24h = false;
-    let selectedEvents = todayEvents;
+    let selectedEvents = todayAllEvents;
 
-    if (todayEvents.length < 3) {
-      const next24hEvents = allSupportedEvents.filter((ev) =>
+    if (todayPrimaryEvents.length < 3) {
+      const next24hEvents = allEvents.filter((ev) =>
         isWithinPeruWindow(ev.commence_time, now, 24, todayLima, tzParam)
       );
-      if (next24hEvents.length > todayEvents.length) {
+      if (next24hEvents.length > todayAllEvents.length) {
         windowExtended24h = true;
         selectedEvents = next24hEvents;
-      } else if (next24hEvents.length === 0 && allSupportedEvents.length > 0) {
-        // Last-resort upcoming window (up to 48h) so board isn't empty on off-days
+      } else if (next24hEvents.length === 0 && allEvents.length > 0) {
         windowExtended24h = true;
-        selectedEvents = allSupportedEvents
+        selectedEvents = allEvents
           .filter((ev) => isWithinPeruWindow(ev.commence_time, now, 48, todayLima, tzParam))
-          .slice(0, 20);
+          .slice(0, 24);
       }
     }
 
-    selectedEvents.sort(
-      (a, b) => new Date(a.commence_time).getTime() - new Date(b.commence_time).getTime()
-    );
+    // Strict sport priority: 1. Football -> 2. Basketball (NBA) -> 3. Other, then league priority, then kickoff
+    selectedEvents.sort((a, b) => {
+      const sportDiff =
+        getSportPriorityRank(inferSportFromKey(a.sport_key)) -
+        getSportPriorityRank(inferSportFromKey(b.sport_key));
+      if (sportDiff !== 0) return sportDiff;
+      const prioDiff = getOddsLeaguePriority(a.sport_key) - getOddsLeaguePriority(b.sport_key);
+      if (prioDiff !== 0) return prioDiff;
+      return new Date(a.commence_time).getTime() - new Date(b.commence_time).getTime();
+    });
 
     const oddsByMatch: Record<string, BetanoOddsEntry> = {};
     const oddsEntries: BetanoOddsEntry[] = [];
@@ -501,7 +637,7 @@ export async function GET(request: NextRequest) {
 
     for (const event of selectedEvents) {
       const sport = inferSportFromKey(event.sport_key);
-      if (!sport) continue;
+      const leaguePriority = getOddsLeaguePriority(event.sport_key);
 
       const betanoBook = event.bookmakers.find(
         (b) =>
@@ -536,6 +672,7 @@ export async function GET(request: NextRequest) {
             sport,
             league: inferLeagueName(event),
             leagueCountry: sport === "basketball" ? "EE. UU." : "Internacional",
+            leaguePriority,
             commenceTime: event.commence_time,
           };
         } else {
@@ -557,6 +694,7 @@ export async function GET(request: NextRequest) {
             sport,
             league: inferLeagueName(event),
             leagueCountry: sport === "basketball" ? "EE. UU." : "Internacional",
+            leaguePriority,
             commenceTime: event.commence_time,
           };
         }
@@ -579,6 +717,7 @@ export async function GET(request: NextRequest) {
           sport,
           league: inferLeagueName(event),
           leagueCountry: sport === "basketball" ? "EE. UU." : "Internacional",
+          leaguePriority,
           commenceTime: event.commence_time,
         };
       }
@@ -596,7 +735,6 @@ export async function GET(request: NextRequest) {
     ).length;
     const tomorrowCount = oddsEntries.length - todayCount;
 
-    // Clear errorDetail if we successfully fetched events from at least one endpoint
     if (oddsEntries.length > 0) {
       errorDetail = undefined;
       lastHttpStatus = 200;
@@ -631,7 +769,7 @@ export async function GET(request: NextRequest) {
 
     return NextResponse.json(payload, {
       headers: {
-        "Cache-Control": "public, s-maxage=900, stale-while-revalidate=300",
+        "Cache-Control": "public, s-maxage=1800, stale-while-revalidate=600",
       },
     });
   } catch (error) {

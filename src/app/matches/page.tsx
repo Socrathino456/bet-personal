@@ -10,6 +10,7 @@ import {
   ChevronUp,
   Clock,
   Filter,
+  Pencil,
   Plus,
   Search,
   Sparkles,
@@ -21,9 +22,15 @@ import {
   formatLocalTime,
   formatOdds,
   formatPercent,
+  getMarketShortBadge,
   getMarketTypeLabel,
 } from "@/lib/formatters";
-import type { FormResult, MatchWithAnalysis, SportType } from "@/types/betting";
+import type {
+  FormResult,
+  MarketCategory,
+  MatchWithAnalysis,
+  SportType,
+} from "@/types/betting";
 
 function FormBadge({ result }: { result: FormResult }) {
   const styles: Record<FormResult, string> = {
@@ -40,12 +47,20 @@ function FormBadge({ result }: { result: FormResult }) {
   );
 }
 
+const FOOTBALL_MARKET_TABS: Array<{ key: MarketCategory; label: string }> = [
+  { key: "principal", label: "Principal (1X2 / Doble Op.)" },
+  { key: "goals_btts", label: "Goles / BTTS" },
+  { key: "specials", label: "Especiales (Córners / Tarj. / Rem.)" },
+];
+
 export default function MatchesPage() {
   const {
     settings,
     marketData,
     slipSelections,
+    customOddsOverrides,
     toggleSlipSelection,
+    setCustomOdds,
   } = useBetStore();
 
   const [query, setQuery] = useState("");
@@ -55,11 +70,20 @@ export default function MatchesPage() {
   const [onlyWithOdds, setOnlyWithOdds] = useState(false);
   const [onlyValue, setOnlyValue] = useState(false);
   const [expandedMatchIds, setExpandedMatchIds] = useState<Record<string, boolean>>({});
+  const [matchCategoryTab, setMatchCategoryTab] = useState<Record<string, MarketCategory>>({});
+
+  const otherSportCount = useMemo(
+    () => marketData.matches.filter((m) => m.sport === "other").length,
+    [marketData.matches]
+  );
 
   const leagues = useMemo(() => {
     const set = new Set<string>();
     marketData.matches.forEach((m) => {
-      if (sportFilter === "all" || m.sport === sportFilter) {
+      if (sportFilter === "all") {
+        // Keep primary leagues in default league strip without clutter from "other"
+        if (m.sport !== "other") set.add(m.league);
+      } else if (m.sport === sportFilter) {
         set.add(m.league);
       }
     });
@@ -90,8 +114,9 @@ export default function MatchesPage() {
     onlyValue,
   ]);
 
+  // Strict sport priority: 1. Football -> 2. Basketball (NBA) -> 3. Other
   const groupedBySport = useMemo(() => {
-    const sportOrder: SportType[] = ["football", "basketball"];
+    const sportOrder: SportType[] = ["football", "basketball", "other"];
     return sportOrder
       .map((sport) => {
         const matchesForSport = filteredMatches.filter((m) => m.sport === sport);
@@ -120,6 +145,9 @@ export default function MatchesPage() {
   const toggleExpand = (matchId: string) => {
     setExpandedMatchIds((prev) => ({ ...prev, [matchId]: !prev[matchId] }));
   };
+
+  const getActiveCategory = (matchId: string): MarketCategory =>
+    matchCategoryTab[matchId] ?? "principal";
 
   const diag = marketData.diagnostics;
   const apiErrorReason =
@@ -191,12 +219,12 @@ export default function MatchesPage() {
           type="search"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
-          placeholder="Buscar equipo, liga o país..."
+          placeholder="Buscar equipo, liga o copa..."
           className="w-full rounded-xl border border-[#1F2631] bg-[#11151B] py-2.5 pr-3.5 pl-10 text-sm text-[#F3F5F7] placeholder:text-[#667183] outline-none transition-colors focus:border-emerald-500/50"
         />
       </div>
 
-      {/* Sport & Quick Availability Filters */}
+      {/* Sport Priority Tabs (1. Fútbol -> 2. NBA -> 3. Otros) + Quick Filters */}
       <div className="space-y-2">
         <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
           {(
@@ -204,6 +232,9 @@ export default function MatchesPage() {
               { key: "all", label: "Todos" },
               { key: "football", label: "Fútbol" },
               { key: "basketball", label: "NBA" },
+              ...(otherSportCount > 0
+                ? [{ key: "other" as const, label: `Otros (${otherSportCount})` }]
+                : []),
             ] as const
           ).map((item) => (
             <button
@@ -317,7 +348,7 @@ export default function MatchesPage() {
         </div>
       )}
 
-      {/* Matches List Grouped by Sport & League */}
+      {/* Matches List Grouped by Priority Sport & League */}
       {marketData.loading ? (
         <div className="space-y-3">
           {[1, 2, 3, 4].map((i) => (
@@ -362,6 +393,11 @@ export default function MatchesPage() {
                   {leagueGroup.matches.map((match) => {
                     const isExpanded = Boolean(expandedMatchIds[match.id]);
                     const best = match.bestSelection;
+                    const activeCat = getActiveCategory(match.id);
+                    const displayedSelections =
+                      match.sport === "football"
+                        ? match.selections.filter((s) => s.category === activeCat)
+                        : match.selections;
 
                     return (
                       <article
@@ -432,13 +468,13 @@ export default function MatchesPage() {
                             </div>
                           </div>
 
-                          {/* Best Market Highlight (for Betano OR Reference Market Odds) */}
+                          {/* Best Market Highlight */}
                           {match.hasOdds && best && (
                             <div className="mt-3 flex items-center justify-between gap-2 rounded-xl bg-[#0D1117] px-3 py-2 ring-1 ring-[#1B222D]">
                               <div className="min-w-0">
                                 <div className="flex items-center gap-1.5">
-                                  <span className="text-[10px] font-medium text-[#7F8A9C]">
-                                    Mejor probabilidad
+                                  <span className="rounded bg-[#171E29] px-1.5 py-0.2 text-[9px] font-medium text-[#9BA4B2]">
+                                    {getMarketShortBadge(best.marketType)}
                                   </span>
                                   {best.isValueBet ? (
                                     <span className="rounded bg-emerald-500/18 px-1.5 py-0.2 font-num text-[9px] font-bold text-emerald-300">
@@ -450,7 +486,7 @@ export default function MatchesPage() {
                                     </span>
                                   ) : null}
                                 </div>
-                                <p className="truncate text-xs font-semibold text-[#F3F5F7]">
+                                <p className="mt-0.5 truncate text-xs font-semibold text-[#F3F5F7]">
                                   {best.label}
                                 </p>
                               </div>
@@ -480,25 +516,58 @@ export default function MatchesPage() {
                             >
                               <span>
                                 {isExpanded
-                                  ? "Ocultar cuotas y análisis"
-                                  : `Ver ${match.selections.length} cuotas (${match.bookmakerLabel})`}
+                                  ? "Ocultar mercados y estadísticas"
+                                  : match.sport === "football"
+                                    ? `Ver ${match.selections.length} mercados (1X2, Doble Op., Goles, Córners, Tarjetas, Remates)`
+                                    : `Ver ${match.selections.length} cuotas (${match.bookmakerLabel})`}
                               </span>
                               {isExpanded ? (
-                                <ChevronUp className="h-4 w-4" />
+                                <ChevronUp className="h-4 w-4 shrink-0" />
                               ) : (
-                                <ChevronDown className="h-4 w-4" />
+                                <ChevronDown className="h-4 w-4 shrink-0" />
                               )}
                             </button>
                           )}
                         </div>
 
-                        {/* Expanded Markets & Statistical Context */}
+                        {/* Expanded Markets & Football Category Tabs */}
                         {match.hasOdds && isExpanded && (
                           <div className="border-t border-[#1C222D] bg-[#0C1016] p-3.5 space-y-3">
-                            {/* Quick Stat Row or No-Vig Notice */}
+                            {/* Football 3-Category Tab Selector */}
+                            {match.sport === "football" && (
+                              <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+                                {FOOTBALL_MARKET_TABS.map((tab) => {
+                                  const active = activeCat === tab.key;
+                                  const count = match.selections.filter(
+                                    (s) => s.category === tab.key
+                                  ).length;
+                                  return (
+                                    <button
+                                      key={tab.key}
+                                      type="button"
+                                      onClick={() =>
+                                        setMatchCategoryTab((prev) => ({
+                                          ...prev,
+                                          [match.id]: tab.key,
+                                        }))
+                                      }
+                                      className={`shrink-0 rounded-lg px-2.5 py-1.5 text-[10.5px] font-semibold transition-colors ${
+                                        active
+                                          ? "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/45"
+                                          : "bg-[#11161F] text-[#8E98A8] ring-1 ring-[#1E2531] hover:text-[#D4DCE7]"
+                                      }`}
+                                    >
+                                      {tab.label} ({count})
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            )}
+
+                            {/* Quick Stat Row */}
                             {match.statsSource === "no_vig_market" ? (
                               <div className="rounded-xl bg-[#11151B] px-3 py-2 text-[11px] text-[#8E98A8] ring-1 ring-[#1D2430]">
-                                Probabilidades calculadas con modelo <strong className="text-[#D4DCE7]">no-vig</strong> a partir de {match.bookmakerLabel}.
+                                Probabilidades derivadas con modelo <strong className="text-[#D4DCE7]">no-vig + Poisson</strong> desde {match.bookmakerLabel}.
                               </div>
                             ) : (
                               <div className="grid grid-cols-3 gap-2 rounded-xl bg-[#11151B] p-2.5 text-center font-num text-[11px] ring-1 ring-[#1D2430]">
@@ -530,25 +599,30 @@ export default function MatchesPage() {
                               </div>
                             )}
 
-                            {/* All Markets sorted by Probability */}
+                            {/* Market Cards */}
                             <div className="space-y-2">
-                              {match.selections.map((sel) => {
+                              {displayedSelections.map((sel) => {
                                 const inSlip = slipSelections.some(
                                   (item) => item.selectionId === sel.selectionId
                                 );
+                                const overrideVal = customOddsOverrides[sel.selectionId];
 
                                 return (
                                   <div
                                     key={sel.selectionId}
-                                    className="rounded-xl border border-[#1E2531] bg-[#11151B] p-2.5"
+                                    className="rounded-xl border border-[#1E2531] bg-[#11151B] p-2.5 space-y-2"
                                   >
-                                    <div className="flex items-center justify-between gap-2">
+                                    <div className="flex items-start justify-between gap-2">
                                       <div className="min-w-0">
                                         <div className="flex flex-wrap items-center gap-1.5">
                                           <span className="text-[10px] text-[#798497]">
                                             {getMarketTypeLabel(sel.marketType)}
                                           </span>
-                                          {sel.isValueBet ? (
+                                          {sel.isSpecialEstimate ? (
+                                            <span className="rounded bg-amber-500/16 px-1.5 py-0.5 text-[9px] font-semibold text-amber-300">
+                                              Mercado Especial (Verificar en Betano)
+                                            </span>
+                                          ) : sel.isValueBet ? (
                                             <span className="rounded bg-emerald-500/18 px-1.5 py-0.5 font-num text-[9px] font-bold text-emerald-300">
                                               VALUE EV {formatPercent(sel.expectedValue, true, true)}
                                             </span>
@@ -565,7 +639,9 @@ export default function MatchesPage() {
 
                                       <div className="flex shrink-0 items-center gap-2">
                                         <span className="rounded-lg bg-[#171E29] px-2 py-1 font-num text-xs font-bold text-amber-300">
-                                          {formatOdds(sel.odds)}
+                                          {sel.isSpecialEstimate
+                                            ? `≥ ${formatOdds(sel.minProfitableOdds)}`
+                                            : formatOdds(sel.odds)}
                                         </span>
                                         <button
                                           type="button"
@@ -590,25 +666,63 @@ export default function MatchesPage() {
                                       </div>
                                     </div>
 
-                                    <div className="mt-2 flex items-center justify-between border-t border-[#1A202B] pt-1.5 font-num text-[11px]">
+                                    {/* Special Market Minimum Profitable Odds + Editable Betano Odds Input */}
+                                    {(sel.isSpecialEstimate || sel.hasCustomOddsOverride) && (
+                                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[#0B0F15] px-2.5 py-1.5 ring-1 ring-[#1D2533]">
+                                        <span className="text-[10.5px] text-amber-200/90">
+                                          Entrar en Betano si paga{" "}
+                                          <strong className="font-num text-amber-300">
+                                            ≥ {formatOdds(sel.minProfitableOdds)}
+                                          </strong>
+                                        </span>
+                                        <label className="flex items-center gap-1.5 text-[10px] text-[#8E98A8]">
+                                          <Pencil className="h-3 w-3 text-emerald-400" />
+                                          <span>Cuota Betano:</span>
+                                          <input
+                                            type="number"
+                                            inputMode="decimal"
+                                            step="0.01"
+                                            min="1.05"
+                                            placeholder={formatOdds(sel.minProfitableOdds)}
+                                            value={overrideVal ?? ""}
+                                            onChange={(e) => {
+                                              const v = Number(e.target.value);
+                                              setCustomOdds(
+                                                sel.selectionId,
+                                                e.target.value === "" || !Number.isFinite(v)
+                                                  ? null
+                                                  : v
+                                              );
+                                            }}
+                                            className="w-16 rounded border border-[#283244] bg-[#111722] px-1.5 py-0.5 text-right font-num text-[11px] font-semibold text-[#F3F5F7] outline-none focus:border-emerald-500/60"
+                                          />
+                                        </label>
+                                      </div>
+                                    )}
+
+                                    <div className="flex items-center justify-between border-t border-[#1A202B] pt-1.5 font-num text-[11px]">
                                       <span className="text-[#9BA4B2]">
-                                        Real:{" "}
+                                        Prob. real:{" "}
                                         <strong className="text-emerald-400">
                                           {formatPercent(sel.estimatedProb, true)}
                                         </strong>
                                       </span>
                                       <span className="text-[#7E899B]">
-                                        Impl.: {formatPercent(sel.impliedProb, true)}
+                                        {sel.isSpecialEstimate
+                                          ? sel.statProjection || "Proyección Poisson"
+                                          : `Impl. ${formatPercent(sel.impliedProb, true)}`}
                                       </span>
-                                      <span
-                                        className={
-                                          sel.edge >= 0 ? "text-emerald-400" : "text-[#7E899B]"
-                                        }
-                                      >
-                                        Edge {formatPercent(sel.edge, true, true)}
-                                      </span>
+                                      {!sel.isSpecialEstimate && (
+                                        <span
+                                          className={
+                                            sel.edge >= 0 ? "text-emerald-400" : "text-[#7E899B]"
+                                          }
+                                        >
+                                          Edge {formatPercent(sel.edge, true, true)}
+                                        </span>
+                                      )}
                                     </div>
-                                    <p className="mt-1 text-[10px] leading-snug text-[#788396]">
+                                    <p className="text-[10px] leading-snug text-[#788396]">
                                       {sel.reasoning}
                                     </p>
                                   </div>

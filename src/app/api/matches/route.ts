@@ -8,6 +8,7 @@ import {
 } from "@/lib/formatters";
 import { getMockMatchesForDate } from "@/lib/mockData";
 import type {
+  BetanoOutcome,
   FormResult,
   MatchItem,
   MatchesApiResponse,
@@ -36,26 +37,65 @@ interface ApiFootballResponse {
   errors?: Record<string, string> | string[];
 }
 
-// Curated top leagues prioritized first, then expanded to any active fixture if needed
-const PRIORITY_LEAGUE_IDS = new Set([
-  2,   // UEFA Champions League
-  3,   // UEFA Europa League
-  848, // UEFA Conference League
-  39,  // Premier League
-  140, // LaLiga
-  135, // Serie A
-  78,  // Bundesliga
-  61,  // Ligue 1
-  281, // Liga 1 Peru
-  13,  // Copa Libertadores
-  11,  // Copa Sudamericana
-  71,  // Brasileirao Serie A
-  128, // Liga Profesional Argentina
-  253, // MLS
-  262, // Liga MX
-  88,  // Eredivisie
-  94,  // Primeira Liga
-]);
+interface ApiFootballOddValue {
+  value: string;
+  odd: string;
+}
+
+interface ApiFootballOddBet {
+  id: number;
+  name: string;
+  values: ApiFootballOddValue[];
+}
+
+interface ApiFootballOddBookmaker {
+  id: number;
+  name: string;
+  bets: ApiFootballOddBet[];
+}
+
+interface ApiFootballOddsResponse {
+  response?: Array<{
+    fixture: { id: number };
+    bookmakers: ApiFootballOddBookmaker[];
+  }>;
+}
+
+// Strict Football priority ranking (Tier 1: Top Europe + International, Tier 2: Cups + LatAm)
+const LEAGUE_PRIORITY_RANK: Record<number, number> = {
+  // International Tournaments
+  2: 1,   // UEFA Champions League
+  3: 1,   // UEFA Europa League
+  848: 2, // UEFA Conference League
+  13: 1,  // Copa Libertadores
+  11: 2,  // Copa Sudamericana
+  // Top 5 European Leagues
+  140: 1, // LaLiga
+  39: 1,  // Premier League
+  135: 1, // Serie A
+  78: 1,  // Bundesliga
+  61: 1,  // Ligue 1
+  // South America Top Leagues
+  281: 2, // Liga 1 Peru
+  71: 2,  // Brasileirao Serie A
+  128: 2, // Liga Profesional Argentina
+  // Major National Cups
+  143: 2, // Copa del Rey
+  137: 2, // Coppa Italia
+  45: 2,  // FA Cup
+  48: 2,  // EFL Cup
+  81: 3,  // DFB Pokal
+  66: 3,  // Coupe de France
+  // Other strong leagues
+  88: 3,  // Eredivisie
+  94: 3,  // Primeira Liga
+  262: 3, // Liga MX
+  253: 3, // MLS
+};
+
+function getLeaguePriority(leagueId: number): number {
+  return LEAGUE_PRIORITY_RANK[leagueId] ?? 5;
+}
 
 function mapFixtureStatus(shortCode: string): MatchStatus {
   if (["1H", "HT", "2H", "ET", "P", "LIVE", "BT"].includes(shortCode)) return "live";
@@ -91,6 +131,11 @@ function buildBaselineFootballStats(seed: number) {
       avgScored: homeScored,
       avgConceded: homeConceded,
       powerIndex: Math.round(70 + hash(31) * 20),
+      avgCornersFor: Number((4.6 + hash(40) * 2.4).toFixed(1)),
+      avgCornersAgainst: Number((3.6 + hash(41) * 1.9).toFixed(1)),
+      avgCards: Number((1.7 + hash(42) * 1.2).toFixed(1)),
+      avgShotsOnTargetFor: Number((3.9 + hash(43) * 2.2).toFixed(1)),
+      avgShotsOnTargetAgainst: Number((3.0 + hash(44) * 1.7).toFixed(1)),
     },
     away: {
       last5: makeForm(6),
@@ -98,6 +143,11 @@ function buildBaselineFootballStats(seed: number) {
       avgScored: awayScored,
       avgConceded: awayConceded,
       powerIndex: Math.round(66 + hash(33) * 20),
+      avgCornersFor: Number((3.9 + hash(45) * 2.1).toFixed(1)),
+      avgCornersAgainst: Number((4.2 + hash(46) * 2.0).toFixed(1)),
+      avgCards: Number((1.9 + hash(47) * 1.3).toFixed(1)),
+      avgShotsOnTargetFor: Number((3.3 + hash(48) * 1.9).toFixed(1)),
+      avgShotsOnTargetAgainst: Number((3.6 + hash(49) * 1.8).toFixed(1)),
     },
     h2h: {
       homeWins,
@@ -135,8 +185,8 @@ async function fetchApiFootballDate(
     headers: {
       "x-apisports-key": apiKey,
     },
-    // 15-minute server cache to protect free-tier rate limits
-    next: { revalidate: 900 },
+    // 30-minute server cache to strictly protect API-Football's 100 req/day quota
+    next: { revalidate: 1800 },
   });
 
   if (!res.ok) {
@@ -156,6 +206,211 @@ async function fetchApiFootballDate(
   };
 }
 
+/**
+ * Fetches additional real odds (BTTS, Double Chance, Goals +1.5/-3.5, Corners, Cards)
+ * from API-Football for a single top fixture. Cached 30 min (revalidate: 1800).
+ */
+async function fetchFixtureExtraOdds(
+  fixture: ApiFootballFixture,
+  apiKey: string
+): Promise<BetanoOutcome[]> {
+  try {
+    const url = new URL("https://v3.football.api-sports.io/odds");
+    url.searchParams.set("fixture", String(fixture.fixture.id));
+
+    const res = await fetch(url.toString(), {
+      headers: {
+        "x-apisports-key": apiKey,
+      },
+      next: { revalidate: 1800 },
+    });
+
+    if (!res.ok) return [];
+    const data = (await res.json()) as ApiFootballOddsResponse;
+    const bookmakers = data.response?.[0]?.bookmakers ?? [];
+    if (bookmakers.length === 0) return [];
+
+    // Prioritize Betano if present in API-Football odds, else pick first comprehensive bookmaker
+    const betanoBook = bookmakers.find((b) => b.name.toLowerCase().includes("betano"));
+    const selectedBook = betanoBook ?? bookmakers[0];
+    const isBetano = Boolean(betanoBook);
+    const oddsSource: "betano" | "reference" = isBetano ? "betano" : "reference";
+    const bookmakerLabel = isBetano ? "Betano" : `Ref. ${selectedBook.name}`;
+    const matchId = `fb-${fixture.fixture.id}`;
+
+    const outcomes: BetanoOutcome[] = [];
+
+    for (const bet of selectedBook.bets) {
+      const lowerName = bet.name.toLowerCase();
+
+      // 1. Both Teams Score (BTTS)
+      if (bet.id === 8 || lowerName.includes("both teams score")) {
+        for (const v of bet.values) {
+          const odd = Number(v.odd);
+          if (!Number.isFinite(odd) || odd <= 1.05) continue;
+          const isYes = v.value.toLowerCase() === "yes";
+          const isNo = v.value.toLowerCase() === "no";
+          if (!isYes && !isNo) continue;
+
+          outcomes.push({
+            selectionId: `${matchId}:btts:${isYes ? "yes" : "no"}`,
+            matchId,
+            marketType: "btts",
+            category: "goals_btts",
+            label: isYes ? "Ambos Anotan — Sí" : "Ambos Anotan — No",
+            shortLabel: isYes ? "BTTS Sí" : "BTTS No",
+            side: isYes ? "yes" : "no",
+            odds: Number(odd.toFixed(2)),
+            bookmaker: selectedBook.name.toLowerCase(),
+            oddsSource,
+            bookmakerLabel,
+          });
+        }
+      }
+
+      // 2. Double Chance (1X, X2, 12)
+      if (bet.id === 12 || lowerName === "double chance") {
+        for (const v of bet.values) {
+          const odd = Number(v.odd);
+          if (!Number.isFinite(odd) || odd <= 1.05) continue;
+          const val = v.value.toLowerCase();
+          if (val.includes("home/draw") || val === "1x") {
+            outcomes.push({
+              selectionId: `${matchId}:double_chance:1x`,
+              matchId,
+              marketType: "double_chance",
+              category: "principal",
+              label: `Doble Op. 1X (${fixture.teams.home.name} o Empate)`,
+              shortLabel: "1X",
+              side: "1x",
+              odds: Number(odd.toFixed(2)),
+              bookmaker: selectedBook.name.toLowerCase(),
+              oddsSource,
+              bookmakerLabel,
+            });
+          } else if (val.includes("draw/away") || val === "x2") {
+            outcomes.push({
+              selectionId: `${matchId}:double_chance:x2`,
+              matchId,
+              marketType: "double_chance",
+              category: "principal",
+              label: `Doble Op. X2 (Empate o ${fixture.teams.away.name})`,
+              shortLabel: "X2",
+              side: "x2",
+              odds: Number(odd.toFixed(2)),
+              bookmaker: selectedBook.name.toLowerCase(),
+              oddsSource,
+              bookmakerLabel,
+            });
+          } else if (val.includes("home/away") || val === "12") {
+            outcomes.push({
+              selectionId: `${matchId}:double_chance:12`,
+              matchId,
+              marketType: "double_chance",
+              category: "principal",
+              label: "Doble Op. 12 (Sin Empate)",
+              shortLabel: "12",
+              side: "12",
+              odds: Number(odd.toFixed(2)),
+              bookmaker: selectedBook.name.toLowerCase(),
+              oddsSource,
+              bookmakerLabel,
+            });
+          }
+        }
+      }
+
+      // 3. Goals Over/Under (+1.5, +2.5, -3.5)
+      if (bet.id === 5 || lowerName === "goals over/under") {
+        for (const v of bet.values) {
+          const odd = Number(v.odd);
+          if (!Number.isFinite(odd) || odd <= 1.05) continue;
+          const m = v.value.match(/^(Over|Under)\s+([0-9.]+)$/i);
+          if (!m) continue;
+          const side = m[1].toLowerCase() === "over" ? "over" : "under";
+          const point = Number(m[2]);
+          if (point !== 1.5 && point !== 2.5 && point !== 3.5) continue;
+
+          outcomes.push({
+            selectionId: `${matchId}:totals:${side}:${point}`,
+            matchId,
+            marketType: "totals",
+            category: "goals_btts",
+            label: `${side === "over" ? "Más" : "Menos"} de ${point} goles`,
+            shortLabel: `${side === "over" ? "Over" : "Under"} ${point}`,
+            side,
+            point,
+            odds: Number(odd.toFixed(2)),
+            bookmaker: selectedBook.name.toLowerCase(),
+            oddsSource,
+            bookmakerLabel,
+          });
+        }
+      }
+
+      // 4. Corners Over/Under (+8.5, +9.5)
+      if (bet.id === 45 || lowerName.includes("corners over")) {
+        for (const v of bet.values) {
+          const odd = Number(v.odd);
+          if (!Number.isFinite(odd) || odd <= 1.05) continue;
+          const m = v.value.match(/^(Over|Under)\s+([0-9.]+)$/i);
+          if (!m) continue;
+          const side = m[1].toLowerCase() === "over" ? "over" : "under";
+          const point = Number(m[2]);
+          if (point !== 8.5 && point !== 9.5 && point !== 10.5) continue;
+
+          outcomes.push({
+            selectionId: `${matchId}:corners:${side}:${point}`,
+            matchId,
+            marketType: "corners",
+            category: "specials",
+            label: `${side === "over" ? "Más" : "Menos"} de ${point} córners`,
+            shortLabel: `Córners ${side === "over" ? "+" : "-"}${point}`,
+            side,
+            point,
+            odds: Number(odd.toFixed(2)),
+            bookmaker: selectedBook.name.toLowerCase(),
+            oddsSource,
+            bookmakerLabel,
+          });
+        }
+      }
+
+      // 5. Cards Over/Under (+3.5, +4.5)
+      if (bet.id === 80 || lowerName.includes("cards over")) {
+        for (const v of bet.values) {
+          const odd = Number(v.odd);
+          if (!Number.isFinite(odd) || odd <= 1.05) continue;
+          const m = v.value.match(/^(Over|Under)\s+([0-9.]+)$/i);
+          if (!m) continue;
+          const side = m[1].toLowerCase() === "over" ? "over" : "under";
+          const point = Number(m[2]);
+          if (point !== 3.5 && point !== 4.5 && point !== 5.5) continue;
+
+          outcomes.push({
+            selectionId: `${matchId}:cards:${side}:${point}`,
+            matchId,
+            marketType: "cards",
+            category: "specials",
+            label: `${side === "over" ? "Más" : "Menos"} de ${point} tarjetas`,
+            shortLabel: `Tarjetas ${side === "over" ? "+" : "-"}${point}`,
+            side,
+            point,
+            odds: Number(odd.toFixed(2)),
+            bookmaker: selectedBook.name.toLowerCase(),
+            oddsSource,
+            bookmakerLabel,
+          });
+        }
+      }
+    }
+
+    return outcomes;
+  } catch {
+    return [];
+  }
+}
+
 export async function GET(request: NextRequest) {
   const now = new Date();
   const tzParam = request.nextUrl.searchParams.get("tz") || DEFAULT_TIMEZONE;
@@ -167,7 +422,6 @@ export async function GET(request: NextRequest) {
   const apiFootballKey = process.env.API_FOOTBALL_KEY?.trim();
   const hasOddsKey = Boolean(process.env.THE_ODDS_API_KEY?.trim());
 
-  // Mock Mode only when neither live API key is configured
   if (!apiFootballKey && !hasOddsKey) {
     const mockMatches = getMockMatchesForDate(todayLima, tzParam);
     const todayCount = mockMatches.filter((m) => m.dayLabel === "Hoy").length;
@@ -191,12 +445,11 @@ export async function GET(request: NextRequest) {
     };
     return NextResponse.json(payload, {
       headers: {
-        "Cache-Control": "public, s-maxage=900, stale-while-revalidate=300",
+        "Cache-Control": "public, s-maxage=1800, stale-while-revalidate=600",
       },
     });
   }
 
-  // If only THE_ODDS_API_KEY is set, let /api/odds supply live upcoming matches cleanly
   if (!apiFootballKey && hasOddsKey) {
     const payload: MatchesApiResponse = {
       source: "live",
@@ -240,7 +493,6 @@ export async function GET(request: NextRequest) {
       return NextResponse.json(payload);
     }
 
-    // Keep live/upcoming matches for today in Peru timezone
     const activeToday = todayResult.fixtures.filter(
       (f) => mapFixtureStatus(f.fixture.status.short) !== "finished"
     );
@@ -248,7 +500,6 @@ export async function GET(request: NextRequest) {
     let combinedFixtures = [...activeToday];
     let windowExtended24h = false;
 
-    // If fewer than 3 upcoming/live matches remain today in Peru, extend to next 24 hours (tomorrow in Peru)
     if (activeToday.length < 3) {
       const tomorrowResult = await fetchApiFootballDate(
         tomorrowLima,
@@ -266,16 +517,35 @@ export async function GET(request: NextRequest) {
       }
     }
 
-    // Sort priority leagues first, then kickoff time, keeping generous list for accurate cross-matching with The Odds API
+    // Strict Football league & cup priority ordering
     const sortedFixtures = combinedFixtures.sort((a, b) => {
-      const aPrio = PRIORITY_LEAGUE_IDS.has(a.league.id) ? 0 : 1;
-      const bPrio = PRIORITY_LEAGUE_IDS.has(b.league.id) ? 0 : 1;
-      if (aPrio !== bPrio) return aPrio - bPrio;
+      const prioDiff = getLeaguePriority(a.league.id) - getLeaguePriority(b.league.id);
+      if (prioDiff !== 0) return prioDiff;
       return new Date(a.fixture.date).getTime() - new Date(b.fixture.date).getTime();
     });
 
-    // Preserve priority leagues + extra fixtures (up to 60) so cross-matching with The Odds API rarely misses a match
     const selectedFixtures = sortedFixtures.slice(0, 60);
+
+    // Enrich top 4 highest-priority scheduled football fixtures with API-Football special odds
+    // (strictly capped at 4 requests per 30-min cache window to stay safely under 100 req/day)
+    const topForSpecialOdds = selectedFixtures
+      .filter((f) => mapFixtureStatus(f.fixture.status.short) === "scheduled")
+      .slice(0, 4);
+
+    const extraOddsMap = new Map<number, BetanoOutcome[]>();
+    if (topForSpecialOdds.length > 0) {
+      const extraResults = await Promise.all(
+        topForSpecialOdds.map(async (f) => ({
+          id: f.fixture.id,
+          outcomes: await fetchFixtureExtraOdds(f, apiFootballKey!),
+        }))
+      );
+      for (const item of extraResults) {
+        if (item.outcomes.length > 0) {
+          extraOddsMap.set(item.id, item.outcomes);
+        }
+      }
+    }
 
     const liveFootballMatches: MatchItem[] = selectedFixtures.map((f) => ({
       id: `fb-${f.fixture.id}`,
@@ -283,6 +553,7 @@ export async function GET(request: NextRequest) {
       sport: "football",
       league: f.league.name,
       leagueCountry: f.league.country,
+      leaguePriority: getLeaguePriority(f.league.id),
       homeTeam: f.teams.home.name,
       awayTeam: f.teams.away.name,
       commenceTime: f.fixture.date,
@@ -290,6 +561,7 @@ export async function GET(request: NextRequest) {
       stats: buildBaselineFootballStats(f.fixture.id),
       statsSource: "api_football",
       dayLabel: getPeruDayLabel(f.fixture.date, todayLima, tzParam),
+      extraOdds: extraOddsMap.get(f.fixture.id),
     }));
 
     const todayCount = liveFootballMatches.filter((m) => m.dayLabel === "Hoy").length;
@@ -309,12 +581,13 @@ export async function GET(request: NextRequest) {
         windowExtended24h,
         todayCount,
         tomorrowCount,
+        specialOddsEnriched: extraOddsMap.size,
       },
     };
 
     return NextResponse.json(payload, {
       headers: {
-        "Cache-Control": "public, s-maxage=900, stale-while-revalidate=300",
+        "Cache-Control": "public, s-maxage=1800, stale-while-revalidate=600",
       },
     });
   } catch (error) {

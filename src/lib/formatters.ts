@@ -144,11 +144,58 @@ export function getMarketTypeLabel(marketType: MarketType): string {
   switch (marketType) {
     case "h2h":
       return "Ganador (1X2 / ML)";
+    case "double_chance":
+      return "Doble Oportunidad";
     case "totals":
       return "Totales (Más/Menos)";
+    case "btts":
+      return "Ambos Anotan (BTTS)";
     case "spreads":
       return "Hándicap / Spread";
+    case "corners":
+      return "Córners Totales";
+    case "cards":
+      return "Tarjetas Totales";
+    case "shots_on_target":
+      return "Remates al Arco";
   }
+}
+
+export function getMarketShortBadge(marketType: MarketType): string {
+  switch (marketType) {
+    case "h2h":
+      return "1X2 / ML";
+    case "double_chance":
+      return "Doble Op.";
+    case "totals":
+      return "Totales";
+    case "btts":
+      return "BTTS";
+    case "spreads":
+      return "Spread";
+    case "corners":
+      return "Córners";
+    case "cards":
+      return "Tarjetas";
+    case "shots_on_target":
+      return "Remates";
+  }
+}
+
+export function getMarketCategory(marketType: MarketType): "principal" | "goals_btts" | "specials" {
+  if (marketType === "h2h" || marketType === "double_chance" || marketType === "spreads") {
+    return "principal";
+  }
+  if (marketType === "totals" || marketType === "btts") {
+    return "goals_btts";
+  }
+  return "specials";
+}
+
+export function getSportPriorityRank(sport: "football" | "basketball" | "other"): number {
+  if (sport === "football") return 0;
+  if (sport === "basketball") return 1;
+  return 2;
 }
 
 const TEAM_STOP_WORDS = new Set([
