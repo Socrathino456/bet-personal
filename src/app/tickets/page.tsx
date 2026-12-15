@@ -1,0 +1,519 @@
+"use client";
+
+import React, { useMemo, useState } from "react";
+import {
+  AlertTriangle,
+  Calculator,
+  CheckCircle2,
+  Layers,
+  Plus,
+  Shield,
+  Sparkles,
+  Trash2,
+  X,
+} from "lucide-react";
+import { useBetStore } from "@/hooks/useBetStore";
+import {
+  calculateParlayMetrics,
+  generateDailyTickets,
+} from "@/lib/engine/ticketBuilder";
+import { formatMoney, formatOdds, formatPercent } from "@/lib/formatters";
+import type { EvaluatedSelection, GeneratedTicket } from "@/types/betting";
+
+export default function TicketsPage() {
+  const {
+    hydrated,
+    settings,
+    activeBalance,
+    budget,
+    dailyStatus,
+    marketData,
+    slipSelections,
+    recordTicketBet,
+    recordCustomBet,
+    toggleSlipSelection,
+    loadSelectionsIntoSlip,
+    clearSlip,
+  } = useBetStore();
+
+  const [customStakeInput, setCustomStakeInput] = useState<string>("");
+  const [showAddPicker, setShowAddPicker] = useState(false);
+
+  const generation = useMemo(
+    () =>
+      generateDailyTickets(
+        marketData.matches,
+        activeBalance,
+        settings.riskProfile,
+        dailyStatus.stakedToday
+      ),
+    [marketData.matches, activeBalance, settings.riskProfile, dailyStatus.stakedToday]
+  );
+
+  const allAvailableSelections = useMemo(
+    () =>
+      marketData.matches
+        .filter((m) => m.availableOnBetano)
+        .flatMap((m) => m.selections)
+        .sort((a, b) => b.expectedValue - a.expectedValue),
+    [marketData.matches]
+  );
+
+  const effectiveCustomStake = useMemo(() => {
+    const parsed = Number(customStakeInput.replace(",", "."));
+    if (customStakeInput.trim() !== "" && Number.isFinite(parsed) && parsed >= 0) {
+      return parsed;
+    }
+    return Math.max(1, budget.baseUnit);
+  }, [customStakeInput, budget.baseUnit]);
+
+  const parlayCalc = useMemo(
+    () => calculateParlayMetrics(slipSelections, effectiveCustomStake),
+    [slipSelections, effectiveCustomStake]
+  );
+
+  const handleRegisterCustomParlay = () => {
+    if (slipSelections.length === 0 || parlayCalc.stake <= 0) return;
+    const title =
+      slipSelections.length === 1
+        ? `Personalizada · ${slipSelections[0].label}`
+        : `Combinada (${slipSelections.length} sel.)`;
+    recordCustomBet(title, slipSelections, parlayCalc.stake, "CUSTOM");
+    clearSlip();
+  };
+
+  const renderTicketBadge = (ticket: GeneratedTicket) => {
+    if (ticket.code === "A") {
+      return (
+        <span className="inline-flex items-center gap-1 rounded-md bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
+          <Shield className="h-3 w-3" />
+          Ticket A
+        </span>
+      );
+    }
+    if (ticket.code === "B") {
+      return (
+        <span className="inline-flex items-center gap-1 rounded-md bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-300">
+          <Layers className="h-3 w-3" />
+          Ticket B
+        </span>
+      );
+    }
+    return (
+      <span className="inline-flex items-center gap-1 rounded-md bg-sky-500/15 px-2 py-0.5 text-[10px] font-semibold text-sky-300">
+        <Sparkles className="h-3 w-3" />
+        Ticket C
+      </span>
+    );
+  };
+
+  return (
+    <div className="space-y-5">
+      {/* Header */}
+      <section className="flex items-end justify-between">
+        <div>
+          <p className="text-xs font-medium tracking-wide text-[#838D9E] uppercase">
+            Criterio de Kelly · {budget.riskConfig.label}
+          </p>
+          <h1 className="mt-0.5 text-xl font-semibold tracking-tight text-[#F3F5F7]">
+            Tickets del Día
+          </h1>
+        </div>
+        <div className="text-right">
+          <span className="block text-[10px] text-[#7E899B]">Tope diario restante</span>
+          <span className="font-num text-sm font-semibold text-emerald-400">
+            {hydrated ? formatMoney(budget.remainingDailyCap, settings.currency) : "—"}
+          </span>
+        </div>
+      </section>
+
+      {/* Bankroll Allocation Bar */}
+      <section className="surface-card rounded-2xl p-3.5">
+        <div className="grid grid-cols-3 gap-2 text-center">
+          <div>
+            <span className="block text-[10px] text-[#838D9E]">Saldo activo</span>
+            <span className="mt-0.5 block font-num text-xs font-semibold text-[#F3F5F7]">
+              {hydrated ? formatMoney(activeBalance, settings.currency) : "—"}
+            </span>
+          </div>
+          <div className="border-x border-[#1E2531]">
+            <span className="block text-[10px] text-[#838D9E]">Stake sugerido total</span>
+            <span className="mt-0.5 block font-num text-xs font-semibold text-amber-300">
+              {hydrated
+                ? formatMoney(generation.totalAllocatedStake, settings.currency)
+                : "—"}
+            </span>
+          </div>
+          <div>
+            <span className="block text-[10px] text-[#838D9E]">Unidad base (1u)</span>
+            <span className="mt-0.5 block font-num text-xs font-semibold text-emerald-400">
+              {hydrated ? formatMoney(budget.baseUnit, settings.currency) : "—"}
+            </span>
+          </div>
+        </div>
+      </section>
+
+      {/* Stop-Loss Warning if active */}
+      {dailyStatus.stopLossHit && (
+        <div className="flex items-start gap-2.5 rounded-xl border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-200">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-400" />
+          <p className="leading-snug">
+            Has alcanzado tu Stop-Loss diario. Los tickets se muestran solo como referencia; te
+            recomendamos operar únicamente en Modo Simulación hasta mañana.
+          </p>
+        </div>
+      )}
+
+      {/* 3 Generated Tickets */}
+      {marketData.loading ? (
+        <div className="space-y-3">
+          {[1, 2, 3].map((i) => (
+            <div key={i} className="h-52 animate-pulse rounded-2xl bg-[#11151B]" />
+          ))}
+        </div>
+      ) : generation.tickets.length === 0 ? (
+        <div className="surface-card rounded-2xl p-6 text-center">
+          <p className="text-sm font-medium text-[#D1D7E0]">
+            No se pudieron generar tickets
+          </p>
+          <p className="mt-1 text-xs text-[#838D9E]">
+            Verifica que tu saldo sea mayor a 0 y que haya cuotas disponibles en Betano.
+          </p>
+        </div>
+      ) : (
+        <div className="space-y-4">
+          {generation.tickets.map((ticket) => (
+            <article key={ticket.id} className="surface-card rounded-2xl p-4 space-y-3.5">
+              {/* Ticket Header */}
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <div className="flex items-center gap-2">
+                    {renderTicketBadge(ticket)}
+                    <span className="font-num text-[11px] font-medium text-[#8E98A8]">
+                      Confianza {ticket.confidencePct}%
+                    </span>
+                  </div>
+                  <h2 className="mt-1.5 text-[15px] font-semibold text-[#F3F5F7]">
+                    {ticket.title}
+                  </h2>
+                  <p className="text-xs text-[#8E98A8]">{ticket.subtitle}</p>
+                </div>
+
+                <div className="shrink-0 rounded-xl bg-[#0D1117] px-2.5 py-1.5 text-right ring-1 ring-[#1D2430]">
+                  <span className="block text-[10px] text-[#7D8799]">
+                    {ticket.type === "safe_singles" ? "Cuota prom." : "Cuota Betano"}
+                  </span>
+                  <span className="font-num text-base font-bold text-amber-300">
+                    {formatOdds(ticket.combinedOdds)}
+                  </span>
+                </div>
+              </div>
+
+              {/* Selections List */}
+              <div className="space-y-2">
+                {ticket.type === "safe_singles" && ticket.singleAllocations
+                  ? ticket.singleAllocations.map((alloc) => (
+                      <div
+                        key={alloc.selection.selectionId}
+                        className="rounded-xl bg-[#0D1117] p-2.5 ring-1 ring-[#1B222D]"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <p className="truncate text-xs font-semibold text-[#F3F5F7]">
+                              {alloc.selection.label}
+                            </p>
+                            <p className="truncate text-[11px] text-[#838D9E]">
+                              {alloc.selection.matchLabel} · {alloc.selection.league}
+                            </p>
+                          </div>
+                          <span className="shrink-0 rounded bg-[#171E29] px-1.5 py-0.5 font-num text-xs font-bold text-amber-300">
+                            {formatOdds(alloc.selection.odds)}
+                          </span>
+                        </div>
+                        <div className="mt-2 flex items-center justify-between border-t border-[#181E28] pt-1.5 font-num text-[11px]">
+                          <span className="text-[#8E98A8]">
+                            Prob. {formatPercent(alloc.selection.estimatedProb, true)}
+                          </span>
+                          <span className="text-[#D4DCE7]">
+                            Apostar:{" "}
+                            <strong>{formatMoney(alloc.stake, settings.currency)}</strong>
+                          </span>
+                          <span className="text-emerald-400">
+                            +{formatMoney(alloc.netProfit, settings.currency)}
+                          </span>
+                        </div>
+                      </div>
+                    ))
+                  : ticket.selections.map((sel) => (
+                      <div
+                        key={sel.selectionId}
+                        className="flex items-center justify-between gap-2 rounded-xl bg-[#0D1117] px-3 py-2 ring-1 ring-[#1B222D]"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5">
+                            <p className="truncate text-xs font-semibold text-[#F3F5F7]">
+                              {sel.label}
+                            </p>
+                            {sel.isValueBet && (
+                              <span className="shrink-0 rounded bg-emerald-500/18 px-1 py-0.2 font-num text-[9px] font-bold text-emerald-300">
+                                EV+
+                              </span>
+                            )}
+                          </div>
+                          <p className="truncate text-[11px] text-[#838D9E]">
+                            {sel.matchLabel} · {sel.league}
+                          </p>
+                        </div>
+                        <div className="shrink-0 text-right font-num">
+                          <span className="block text-xs font-bold text-amber-300">
+                            {formatOdds(sel.odds)}
+                          </span>
+                          <span className="block text-[10px] text-emerald-400">
+                            {formatPercent(sel.estimatedProb, true)}
+                          </span>
+                        </div>
+                      </div>
+                    ))}
+              </div>
+
+              {/* Financial Summary Row */}
+              <div className="grid grid-cols-3 gap-2 rounded-xl bg-[#0D1117] p-2.5 text-center ring-1 ring-[#1C232E]">
+                <div>
+                  <span className="block text-[10px] text-[#7E899B]">Monto exacto</span>
+                  <span className="mt-0.5 block font-num text-xs font-bold text-[#F3F5F7]">
+                    {formatMoney(ticket.stake, settings.currency)}
+                  </span>
+                </div>
+                <div className="border-x border-[#1C232E]">
+                  <span className="block text-[10px] text-[#7E899B]">Ganancia neta</span>
+                  <span className="mt-0.5 block font-num text-xs font-bold text-emerald-400">
+                    +{formatMoney(ticket.netProfit, settings.currency)}
+                  </span>
+                </div>
+                <div>
+                  <span className="block text-[10px] text-[#7E899B]">EV / Bankroll</span>
+                  <span
+                    className={`mt-0.5 block font-num text-xs font-semibold ${
+                      ticket.expectedValuePct >= 0 ? "text-emerald-300" : "text-[#9BA4B2]"
+                    }`}
+                  >
+                    {ticket.expectedValuePct >= 0 ? "+" : ""}
+                    {ticket.expectedValuePct.toFixed(1)}% · {ticket.kellyFractionUsed}%
+                  </span>
+                </div>
+              </div>
+
+              <p className="text-[11px] leading-relaxed text-[#838D9E]">{ticket.rationale}</p>
+
+              {/* Action Buttons */}
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  id={`register-ticket-${ticket.code.toLowerCase()}-btn`}
+                  onClick={() => recordTicketBet(ticket)}
+                  className="flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-emerald-500 py-2.5 text-xs font-semibold text-[#06130D] transition-colors hover:bg-emerald-400 active:scale-[0.99]"
+                >
+                  <CheckCircle2 className="h-4 w-4" />
+                  Registrar apuesta
+                </button>
+                <button
+                  type="button"
+                  onClick={() => loadSelectionsIntoSlip(ticket.selections)}
+                  className="inline-flex items-center justify-center gap-1 rounded-xl border border-[#263040] bg-[#141A23] px-3 py-2.5 text-xs font-medium text-[#D1D7E0] transition-colors hover:bg-[#1C2431]"
+                >
+                  <Calculator className="h-3.5 w-3.5 text-amber-300" />
+                  Editar
+                </button>
+              </div>
+            </article>
+          ))}
+        </div>
+      )}
+
+      {/* Quick Parlay Calculator */}
+      <section id="calculadora" className="surface-card rounded-2xl p-4 space-y-3.5">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <Calculator className="h-4 w-4 text-amber-400" />
+            <h2 className="text-sm font-semibold text-[#F3F5F7]">
+              Calculadora Rápida de Combinadas
+            </h2>
+          </div>
+          {slipSelections.length > 0 && (
+            <button
+              type="button"
+              onClick={clearSlip}
+              className="inline-flex items-center gap-1 text-[11px] font-medium text-[#8E98A8] hover:text-red-300"
+            >
+              <Trash2 className="h-3 w-3" />
+              Limpiar
+            </button>
+          )}
+        </div>
+
+        <p className="text-xs text-[#838D9E]">
+          Añade o quita selecciones de Betano (o pulsa &ldquo;Editar&rdquo; en un ticket) para
+          recalcular cuota total, EV y ganancia neta al instante.
+        </p>
+
+        {/* Active Selections in Calculator */}
+        {slipSelections.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-[#263040] bg-[#0C1016] p-4 text-center">
+            <p className="text-xs text-[#8E98A8]">
+              Aún no has agregado selecciones a tu combinada.
+            </p>
+          </div>
+        ) : (
+          <div className="space-y-2">
+            {slipSelections.map((sel) => (
+              <div
+                key={sel.selectionId}
+                className="flex items-center justify-between gap-2 rounded-xl bg-[#0D1117] px-3 py-2 ring-1 ring-[#1D2430]"
+              >
+                <div className="min-w-0">
+                  <p className="truncate text-xs font-semibold text-[#F3F5F7]">{sel.label}</p>
+                  <p className="truncate text-[10px] text-[#838D9E]">{sel.matchLabel}</p>
+                </div>
+                <div className="flex shrink-0 items-center gap-2">
+                  <span className="font-num text-xs font-bold text-amber-300">
+                    {formatOdds(sel.odds)}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => toggleSlipSelection(sel)}
+                    aria-label="Quitar selección"
+                    className="flex h-6 w-6 items-center justify-center rounded-md bg-[#181F2A] text-[#9BA4B2] hover:text-red-300"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* Inline Add Selection Drawer */}
+        <div>
+          <button
+            type="button"
+            id="toggle-add-selection-btn"
+            onClick={() => setShowAddPicker((v) => !v)}
+            className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-[#242D3C] bg-[#131922] py-2 text-xs font-medium text-[#D1D7E0] hover:bg-[#1A2230]"
+          >
+            <Plus className="h-3.5 w-3.5 text-emerald-400" />
+            {showAddPicker
+              ? "Cerrar selector de cuotas Betano"
+              : "Añadir selección de Betano"}
+          </button>
+
+          {showAddPicker && (
+            <div className="mt-2.5 max-h-56 space-y-1.5 overflow-y-auto rounded-xl border border-[#1E2531] bg-[#0B0F15] p-2">
+              {allAvailableSelections.slice(0, 16).map((sel: EvaluatedSelection) => {
+                const selected = slipSelections.some(
+                  (s) => s.selectionId === sel.selectionId
+                );
+                return (
+                  <button
+                    key={sel.selectionId}
+                    type="button"
+                    onClick={() => toggleSlipSelection(sel)}
+                    className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition-colors ${
+                      selected
+                        ? "bg-emerald-500/15 ring-1 ring-emerald-500/40"
+                        : "bg-[#11161E] hover:bg-[#171E29]"
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <p className="truncate text-xs font-medium text-[#F3F5F7]">
+                        {sel.label}
+                      </p>
+                      <p className="truncate text-[10px] text-[#7E899B]">
+                        {sel.matchLabel} · Prob {formatPercent(sel.estimatedProb, true)}
+                      </p>
+                    </div>
+                    <span className="shrink-0 font-num text-xs font-bold text-amber-300">
+                      {formatOdds(sel.odds)}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Custom Stake Controls & Instant Recalculation */}
+        {slipSelections.length > 0 && (
+          <div className="space-y-3 border-t border-[#1D2430] pt-3">
+            <div className="flex items-center gap-2">
+              <div className="relative flex-1">
+                <span className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 font-num text-xs text-[#7E899B]">
+                  {settings.currency === "PEN" ? "S/" : "$"}
+                </span>
+                <input
+                  id="parlay-stake-input"
+                  type="number"
+                  inputMode="decimal"
+                  min="1"
+                  step="0.5"
+                  value={customStakeInput}
+                  placeholder={String(Math.max(1, budget.baseUnit))}
+                  onChange={(e) => setCustomStakeInput(e.target.value)}
+                  className="w-full rounded-xl border border-[#242C38] bg-[#0B0E13] py-2 pr-3 pl-8 font-num text-xs font-semibold text-[#F3F5F7] outline-none focus:border-emerald-500/60"
+                />
+              </div>
+
+              {[0.5, 1, 2].map((mult) => (
+                <button
+                  key={mult}
+                  type="button"
+                  onClick={() =>
+                    setCustomStakeInput(String(Math.max(1, Math.round(budget.baseUnit * mult * 100) / 100)))
+                  }
+                  className="rounded-lg border border-[#222A37] bg-[#131922] px-2.5 py-2 font-num text-[11px] font-medium text-[#C5CCD8] hover:border-[#323E52]"
+                >
+                  {mult}u
+                </button>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-3 gap-2 rounded-xl bg-[#0D1117] p-2.5 text-center ring-1 ring-[#1D2430]">
+              <div>
+                <span className="block text-[10px] text-[#7E899B]">Cuota total</span>
+                <span className="mt-0.5 block font-num text-sm font-bold text-amber-300">
+                  {formatOdds(parlayCalc.combinedOdds)}
+                </span>
+              </div>
+              <div className="border-x border-[#1C232E]">
+                <span className="block text-[10px] text-[#7E899B]">Ganancia neta</span>
+                <span className="mt-0.5 block font-num text-sm font-bold text-emerald-400">
+                  +{formatMoney(parlayCalc.netProfit, settings.currency)}
+                </span>
+              </div>
+              <div>
+                <span className="block text-[10px] text-[#7E899B]">EV estimado</span>
+                <span
+                  className={`mt-0.5 block font-num text-sm font-semibold ${
+                    parlayCalc.expectedValuePct >= 0 ? "text-emerald-300" : "text-red-300"
+                  }`}
+                >
+                  {parlayCalc.expectedValuePct >= 0 ? "+" : ""}
+                  {parlayCalc.expectedValuePct.toFixed(1)}%
+                </span>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              id="register-custom-parlay-btn"
+              onClick={handleRegisterCustomParlay}
+              className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-amber-400 py-2.5 text-xs font-semibold text-[#090B0E] transition-colors hover:bg-amber-300"
+            >
+              <CheckCircle2 className="h-4 w-4" />
+              Registrar combinada ({formatMoney(parlayCalc.stake, settings.currency)})
+            </button>
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}
