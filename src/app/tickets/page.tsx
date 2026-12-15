@@ -155,6 +155,19 @@ export default function TicketsPage() {
           Ref. Mercado
         </span>
       )}
+      {sel.oddsMovement?.isStrongDrop ? (
+        <span className="shrink-0 rounded bg-amber-500/20 px-1.5 py-0.5 font-num text-[9px] font-bold text-amber-300">
+          ↓ {sel.oddsMovement.deltaPct.toFixed(1)}%
+        </span>
+      ) : sel.oddsMovement && sel.oddsMovement.direction !== "flat" ? (
+        <span
+          className={`shrink-0 font-num text-[10px] font-bold ${
+            sel.oddsMovement.direction === "down" ? "text-amber-300" : "text-sky-300"
+          }`}
+        >
+          {sel.oddsMovement.direction === "down" ? "↓" : "↑"}
+        </span>
+      ) : null}
     </>
   );
 

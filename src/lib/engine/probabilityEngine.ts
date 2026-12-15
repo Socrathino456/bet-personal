@@ -13,6 +13,7 @@ import type {
   MatchAnalyzeApiResponse,
   MatchItem,
   MatchWithAnalysis,
+  OddsMovement,
   OnDemandPrediction,
   SportType,
   TeamRecentStats,
@@ -1044,7 +1045,8 @@ export function evaluateMatchMarkets(
   todayKeyLima?: string,
   timeZone: string = DEFAULT_TIMEZONE,
   customOddsOverrides: Record<string, number> = {},
-  onDemandAnalysis?: MatchAnalyzeApiResponse
+  onDemandAnalysis?: MatchAnalyzeApiResponse,
+  oddsMovements: Record<string, OddsMovement> = {}
 ): MatchWithAnalysis {
   const dayLabel =
     match.dayLabel ??
@@ -1196,6 +1198,10 @@ export function evaluateMatchMarkets(
       isSpecialEstimate,
       minProfitableOdds,
       hasCustomOddsOverride: hasCustomOverride,
+      oddsMovement:
+        !hasCustomOverride && !isSpecialEstimate
+          ? oddsMovements[outcome.selectionId]
+          : undefined,
     };
   });
 
@@ -1217,6 +1223,10 @@ export function evaluateMatchMarkets(
       return scoreB - scoreA;
     })[0] ?? null;
 
+  const strongDrops = evaluated
+    .filter((s) => s.oddsMovement?.isStrongDrop)
+    .sort((a, b) => (a.oddsMovement?.deltaPct ?? 0) - (b.oddsMovement?.deltaPct ?? 0));
+
   return {
     ...match,
     dayLabel,
@@ -1231,6 +1241,8 @@ export function evaluateMatchMarkets(
     selections: evaluated,
     bestSelection,
     valueBetCount,
+    droppingOddsCount: strongDrops.length,
+    topDroppingSelection: strongDrops[0] ?? null,
   };
 }
 
@@ -1299,7 +1311,8 @@ export function analyzeMatchesWithOdds(
   todayKeyLima?: string,
   timeZone: string = DEFAULT_TIMEZONE,
   customOddsOverrides: Record<string, number> = {},
-  onDemandAnalyses: Record<string, MatchAnalyzeApiResponse> = {}
+  onDemandAnalyses: Record<string, MatchAnalyzeApiResponse> = {},
+  oddsMovements: Record<string, OddsMovement> = {}
 ): MatchWithAnalysis[] {
   const uniqueEntriesMap = new Map<string, BetanoOddsEntry>();
   const sourceList =
@@ -1341,7 +1354,8 @@ export function analyzeMatchesWithOdds(
       todayKeyLima,
       timeZone,
       customOddsOverrides,
-      onDemandAnalyses[match.id]
+      onDemandAnalyses[match.id],
+      oddsMovements
     );
   });
 
@@ -1370,7 +1384,8 @@ export function analyzeMatchesWithOdds(
         todayKeyLima,
         timeZone,
         customOddsOverrides,
-        onDemandAnalyses[syntheticMatch.id]
+        onDemandAnalyses[syntheticMatch.id],
+        oddsMovements
       )
     );
   }

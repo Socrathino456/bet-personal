@@ -34,6 +34,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     dailyStatus,
     marketData,
     slipSelections,
+    manualCooldownRemainingSec,
     toastMessage,
     toggleSimulationMode,
     refreshMarketData,
@@ -87,10 +88,19 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               <button
                 type="button"
                 id="header-refresh-btn"
-                onClick={() => void refreshMarketData()}
+                onClick={() => void refreshMarketData({ isManual: true })}
                 disabled={marketData.loading}
+                title={
+                  manualCooldownRemainingSec > 0
+                    ? `Cooldown activo (${Math.floor(manualCooldownRemainingSec / 60)}:${String(manualCooldownRemainingSec % 60).padStart(2, "0")})`
+                    : "Actualizar partidos y cuotas"
+                }
                 aria-label="Actualizar partidos y cuotas"
-                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[#11151B] text-[#9BA4B2] ring-1 ring-[#1F2631] transition-colors hover:text-[#F3F5F7] disabled:opacity-50"
+                className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[#11151B] ring-1 ring-[#1F2631] transition-colors disabled:opacity-50 ${
+                  manualCooldownRemainingSec > 0
+                    ? "text-[#586375]"
+                    : "text-[#9BA4B2] hover:text-[#F3F5F7]"
+                }`}
               >
                 <RefreshCw
                   className={`h-3.5 w-3.5 ${marketData.loading ? "animate-spin text-emerald-400" : ""}`}

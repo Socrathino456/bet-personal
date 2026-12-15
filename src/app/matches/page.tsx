@@ -12,11 +12,15 @@ import {
   ChevronUp,
   Clock,
   Filter,
+  Flame,
   Loader2,
   Pencil,
   Plus,
+  RefreshCw,
   Search,
   Sparkles,
+  TrendingDown,
+  WifiOff,
 } from "lucide-react";
 import { useBetStore } from "@/hooks/useBetStore";
 import { getSportLabel } from "@/lib/engine/probabilityEngine";
@@ -31,9 +35,11 @@ import {
   getMarketTypeLabel,
 } from "@/lib/formatters";
 import type {
+  AutoRefreshIntervalMinutes,
   FormResult,
   MarketCategory,
   MatchWithAnalysis,
+  OddsMovement,
   SportType,
 } from "@/types/betting";
 
@@ -52,11 +58,48 @@ function FormBadge({ result }: { result: FormResult }) {
   );
 }
 
+function OddsMovementIndicator({ movement }: { movement?: OddsMovement }) {
+  if (!movement || movement.direction === "flat") return null;
+
+  if (movement.isStrongDrop) {
+    return (
+      <span className="inline-flex items-center gap-0.5 rounded bg-amber-500/20 px-1.5 py-0.5 font-num text-[9.5px] font-bold text-amber-300 ring-1 ring-amber-500/40">
+        ↓ {movement.deltaPct.toFixed(1)}% · {formatOdds(movement.previousOdds)} →{" "}
+        {formatOdds(movement.currentOdds)}
+      </span>
+    );
+  }
+
+  return (
+    <span
+      title={`Movimiento: ${formatOdds(movement.previousOdds)} → ${formatOdds(movement.currentOdds)} (${movement.deltaPct > 0 ? "+" : ""}${movement.deltaPct.toFixed(1)}%)`}
+      className={`font-num text-[11px] font-bold ${
+        movement.direction === "down" ? "text-amber-300" : "text-sky-300"
+      }`}
+    >
+      {movement.direction === "down" ? "↓" : "↑"}
+    </span>
+  );
+}
+
 const FOOTBALL_MARKET_TABS: Array<{ key: MarketCategory; label: string }> = [
   { key: "principal", label: "Principal (1X2 / Doble Op.)" },
   { key: "goals_btts", label: "Goles / BTTS" },
   { key: "specials", label: "Especiales (Córners / Tarj. / Rem.)" },
 ];
+
+const REFRESH_OPTIONS: Array<{ value: AutoRefreshIntervalMinutes; label: string }> = [
+  { value: 15, label: "15m" },
+  { value: 30, label: "30m" },
+  { value: 60, label: "60m" },
+  { value: 0, label: "Manual" },
+];
+
+function formatCooldownClock(seconds: number): string {
+  const m = Math.floor(seconds / 60);
+  const s = seconds % 60;
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
 
 export default function MatchesPage() {
   const {
@@ -67,6 +110,11 @@ export default function MatchesPage() {
     slipSelections,
     customOddsOverrides,
     analyzingMatchIds,
+    autoRefreshMinutes,
+    manualCooldownRemainingSec,
+    isOnline,
+    setAutoRefreshMinutes,
+    refreshMarketData,
     toggleSlipSelection,
     setCustomOdds,
     analyzeMatchOnDemand,
@@ -79,6 +127,7 @@ export default function MatchesPage() {
   const [onlyBetano, setOnlyBetano] = useState(false);
   const [onlyWithOdds, setOnlyWithOdds] = useState(false);
   const [onlyValue, setOnlyValue] = useState(false);
+  const [onlyDroppingOdds, setOnlyDroppingOdds] = useState(false);
   const [expandedMatchIds, setExpandedMatchIds] = useState<Record<string, boolean>>({});
   const [matchCategoryTab, setMatchCategoryTab] = useState<Record<string, MarketCategory>>({});
 
@@ -107,6 +156,7 @@ export default function MatchesPage() {
       if (onlyBetano && match.oddsSource !== "betano") return false;
       if (onlyWithOdds && !match.hasOdds) return false;
       if (onlyValue && match.valueBetCount === 0) return false;
+      if (onlyDroppingOdds && match.droppingOddsCount === 0) return false;
       if (q) {
         const haystack = `${match.homeTeam} ${match.awayTeam} ${match.league} ${match.leagueCountry}`.toLowerCase();
         if (!haystack.includes(q)) return false;
@@ -121,6 +171,7 @@ export default function MatchesPage() {
     onlyBetano,
     onlyWithOdds,
     onlyValue,
+    onlyDroppingOdds,
   ]);
 
   const groupedBySport = useMemo(() => {
@@ -154,7 +205,6 @@ export default function MatchesPage() {
     const currentlyExpanded = Boolean(expandedMatchIds[match.id]);
     setExpandedMatchIds((prev) => ({ ...prev, [match.id]: !currentlyExpanded }));
 
-    // Trigger on-demand API-Football /odds + /predictions automatically the first time a no-odds match is opened
     if (!currentlyExpanded && !match.hasOdds && !match.onDemandAnalyzed) {
       void analyzeMatchOnDemand(match);
     }
@@ -172,7 +222,7 @@ export default function MatchesPage() {
         : marketData.error;
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-3.5">
       {/* Header */}
       <section className="flex items-end justify-between">
         <div>
@@ -187,6 +237,102 @@ export default function MatchesPage() {
           {filteredMatches.length} de {marketData.matches.length}
         </span>
       </section>
+
+      {/* Compact Auto-Refresh Controls + Last Updated PET + Manual Cooldown Button */}
+      <section
+        id="auto-refresh-bar"
+        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#1E2531] bg-[#10151D] px-3 py-2"
+      >
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            id="matches-manual-refresh-btn"
+            onClick={() => void refreshMarketData({ isManual: true })}
+            disabled={marketData.loading || manualCooldownRemainingSec > 0 || !isOnline}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-[#171E2A] px-2.5 py-1 text-[11px] font-semibold text-[#E2E7EF] ring-1 ring-[#263143] transition-colors hover:bg-[#1E2736] disabled:opacity-55"
+          >
+            <RefreshCw
+              className={`h-3 w-3 ${marketData.loading ? "animate-spin text-emerald-400" : "text-emerald-400"}`}
+            />
+            {manualCooldownRemainingSec > 0 ? (
+              <span className="font-num">{formatCooldownClock(manualCooldownRemainingSec)}</span>
+            ) : (
+              <span>Actualizar</span>
+            )}
+          </button>
+
+          <span className="font-num text-[10.5px] text-[#8E98A8]">
+            {!isOnline ? (
+              <span className="inline-flex items-center gap-1 text-red-300">
+                <WifiOff className="h-3 w-3" />
+                Sin red
+              </span>
+            ) : marketData.updatedAt ? (
+              `Act. ${formatLocalTime(marketData.updatedAt, settings.timezone)}`
+            ) : (
+              "Cargando..."
+            )}
+          </span>
+        </div>
+
+        {/* Compact Interval Selector: 15m | 30m (default) | 60m | Manual */}
+        <div
+          role="group"
+          aria-label="Intervalo de auto-actualización"
+          className="inline-flex items-center rounded-lg bg-[#0A0E14] p-0.5 ring-1 ring-[#1D2430]"
+        >
+          {REFRESH_OPTIONS.map((opt) => {
+            const active = autoRefreshMinutes === opt.value;
+            return (
+              <button
+                key={opt.value}
+                type="button"
+                id={`refresh-interval-${opt.value}`}
+                onClick={() => setAutoRefreshMinutes(opt.value)}
+                className={`rounded-md px-2 py-0.5 font-num text-[10px] font-semibold transition-colors ${
+                  active
+                    ? "bg-emerald-500/20 text-emerald-300"
+                    : "text-[#7A8496] hover:text-[#D1D7E0]"
+                }`}
+              >
+                {opt.label}
+              </button>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* Dropping Odds (>= 5%) Compact Alert Banner */}
+      {!marketData.loading && diag.strongDropSelectionCount > 0 && (
+        <section
+          id="dropping-odds-alert-banner"
+          className="flex items-center justify-between gap-2.5 rounded-xl border border-amber-500/40 bg-amber-500/12 px-3 py-2.5"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <Flame className="h-4 w-4 shrink-0 text-amber-400" />
+            <p className="text-xs font-medium text-amber-100 leading-snug">
+              <strong className="font-num font-bold text-amber-300">
+                {diag.strongDropSelectionCount}{" "}
+                {diag.strongDropSelectionCount === 1 ? "cuota cayó" : "cuotas cayeron"} ≥ 5%
+              </strong>{" "}
+              ahora
+            </p>
+          </div>
+          <button
+            type="button"
+            id="banner-dropping-odds-btn"
+            onClick={() => setOnlyDroppingOdds((v) => !v)}
+            className={`shrink-0 inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+              onlyDroppingOdds
+                ? "bg-amber-400 text-[#090B0E]"
+                : "bg-amber-500/25 text-amber-200 ring-1 ring-amber-400/40 hover:bg-amber-500/35"
+            }`}
+          >
+            <TrendingDown className="h-3.5 w-3.5" />
+            {onlyDroppingOdds ? "Ver todos" : "Dropping Odds"}
+          </button>
+        </section>
+      )}
 
       {/* Discreet Backend Diagnostic Strip */}
       <section
@@ -216,6 +362,16 @@ export default function MatchesPage() {
             </div>
           )}
         </div>
+
+        {diag.lowQuotaAutoDisabled && (
+          <div className="mt-1.5 flex items-start gap-1.5 border-t border-[#1C232F] pt-1.5 text-[10.5px] text-amber-300">
+            <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span className="leading-snug">
+              Créditos de The Odds API por debajo de 50: modo cambiado automáticamente a{" "}
+              <strong>Manual</strong> para cuidar tu plan gratuito.
+            </span>
+          </div>
+        )}
 
         {apiErrorReason && (
           <div className="mt-1.5 flex items-start gap-1.5 border-t border-[#1C232F] pt-1.5 text-[10.5px] text-amber-300">
@@ -268,6 +424,25 @@ export default function MatchesPage() {
               {item.label}
             </button>
           ))}
+
+          <button
+            type="button"
+            id="filter-dropping-odds"
+            onClick={() => setOnlyDroppingOdds((v) => !v)}
+            className={`shrink-0 inline-flex items-center gap-1 rounded-full px-3 py-1.5 text-xs font-medium transition-colors ${
+              onlyDroppingOdds
+                ? "bg-amber-400 font-semibold text-[#090B0E]"
+                : diag.strongDropMatchCount > 0
+                  ? "bg-amber-500/18 text-amber-300 ring-1 ring-amber-500/40 hover:bg-amber-500/25"
+                  : "bg-[#11151B] text-[#9BA4B2] ring-1 ring-[#1F2631] hover:text-[#F3F5F7]"
+            }`}
+          >
+            <TrendingDown className="h-3 w-3" />
+            Dropping Odds
+            {diag.strongDropMatchCount > 0 && (
+              <span className="font-num">({diag.strongDropMatchCount})</span>
+            )}
+          </button>
 
           <button
             type="button"
@@ -375,7 +550,9 @@ export default function MatchesPage() {
             No hay partidos con estos filtros
           </p>
           <p className="mt-1 text-xs text-[#838D9E]">
-            Prueba limpiando la búsqueda o desactivando el filtro &ldquo;Solo Betano&rdquo;.
+            {onlyDroppingOdds
+              ? "Todavía no se detectan caídas de cuota ≥ 5% en los partidos filtrados."
+              : "Prueba limpiando la búsqueda o desactivando algún filtro."}
           </p>
         </div>
       ) : (
@@ -408,6 +585,7 @@ export default function MatchesPage() {
                     const isExpanded = Boolean(expandedMatchIds[match.id]);
                     const isAnalyzing = Boolean(analyzingMatchIds[match.id]);
                     const best = match.bestSelection;
+                    const topDrop = match.topDroppingSelection;
                     const activeCat = getActiveCategory(match.id);
                     const displayedSelections =
                       match.sport === "football"
@@ -417,8 +595,25 @@ export default function MatchesPage() {
                     return (
                       <article
                         key={match.id}
-                        className="surface-card overflow-hidden rounded-2xl transition-colors"
+                        className={`surface-card overflow-hidden rounded-2xl transition-colors ${
+                          match.droppingOddsCount > 0 ? "ring-1 ring-amber-500/45" : ""
+                        }`}
                       >
+                        {/* Strong Dropping Odds Banner Inside Match Card */}
+                        {topDrop?.oddsMovement?.isStrongDrop && (
+                          <div className="flex items-center justify-between gap-2 border-b border-amber-500/25 bg-amber-500/12 px-3.5 py-1.5">
+                            <span className="inline-flex items-center gap-1 text-[10px] font-bold tracking-wide text-amber-300 uppercase">
+                              <TrendingDown className="h-3 w-3" />
+                              Dropping Odds · {topDrop.shortLabel}
+                            </span>
+                            <span className="font-num text-[10.5px] font-bold text-amber-200">
+                              ↓ {topDrop.oddsMovement.deltaPct.toFixed(1)}% ·{" "}
+                              {formatOdds(topDrop.oddsMovement.previousOdds)} →{" "}
+                              {formatOdds(topDrop.oddsMovement.currentOdds)}
+                            </span>
+                          </div>
+                        )}
+
                         <div className="p-3.5">
                           {/* Top Row: Day + Peru Time + Odds Source Badge */}
                           <div className="flex items-center justify-between gap-2">
@@ -483,11 +678,11 @@ export default function MatchesPage() {
                             </div>
                           </div>
 
-                          {/* Best Market Highlight (shown for EVERY match, with or without API odds!) */}
+                          {/* Best Market Highlight */}
                           {best && (
                             <div className="mt-3 flex items-center justify-between gap-2 rounded-xl bg-[#0D1117] px-3 py-2 ring-1 ring-[#1B222D]">
                               <div className="min-w-0">
-                                <div className="flex items-center gap-1.5">
+                                <div className="flex flex-wrap items-center gap-1.5">
                                   <span className="rounded bg-[#171E29] px-1.5 py-0.2 text-[9px] font-medium text-[#9BA4B2]">
                                     {getMarketShortBadge(best.marketType)}
                                   </span>
@@ -521,16 +716,19 @@ export default function MatchesPage() {
                                       : `Impl. ${formatPercent(best.impliedProb, true)}`}
                                   </span>
                                 </div>
-                                <span className="rounded-lg bg-[#171E29] px-2 py-1 font-num text-xs font-bold text-amber-300">
+                                <span className="inline-flex items-center gap-1 rounded-lg bg-[#171E29] px-2 py-1 font-num text-xs font-bold text-amber-300">
                                   {best.isSpecialEstimate
                                     ? `≥ ${formatOdds(best.minProfitableOdds)}`
                                     : formatOdds(best.odds)}
+                                  {best.oddsMovement && !best.oddsMovement.isStrongDrop && (
+                                    <OddsMovementIndicator movement={best.oddsMovement} />
+                                  )}
                                 </span>
                               </div>
                             </div>
                           )}
 
-                          {/* Universal Action Button — NEVER blocked even when API odds are missing! */}
+                          {/* Universal Action Button */}
                           <button
                             type="button"
                             id={`analyze-match-${match.id}`}
@@ -561,10 +759,9 @@ export default function MatchesPage() {
                           </button>
                         </div>
 
-                        {/* Universal Expanded Analysis & Real-Time Betano Calculator Panel */}
+                        {/* Expanded Analysis & Real-Time Betano Calculator Panel */}
                         {isExpanded && (
                           <div className="border-t border-[#1C222D] bg-[#0C1016] p-3.5 space-y-3">
-                            {/* On-demand API-Football Loading / Prediction Banner */}
                             {isAnalyzing && (
                               <div className="flex items-center gap-2 rounded-xl bg-emerald-500/10 px-3 py-2 text-[11px] text-emerald-200 ring-1 ring-emerald-500/25">
                                 <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
@@ -584,7 +781,6 @@ export default function MatchesPage() {
                               </div>
                             )}
 
-                            {/* Football 3-Category Tab Selector */}
                             {match.sport === "football" && (
                               <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
                                 {FOOTBALL_MARKET_TABS.map((tab) => {
@@ -615,7 +811,6 @@ export default function MatchesPage() {
                               </div>
                             )}
 
-                            {/* Selection Cards with Always-Available Editable Betano Odd + Live Kelly Stake */}
                             <div className="space-y-2.5">
                               {displayedSelections.map((sel) => {
                                 const inSlip = slipSelections.some(
@@ -646,7 +841,11 @@ export default function MatchesPage() {
                                 return (
                                   <div
                                     key={sel.selectionId}
-                                    className="rounded-xl border border-[#1E2531] bg-[#11151B] p-3 space-y-2.5"
+                                    className={`rounded-xl border bg-[#11151B] p-3 space-y-2.5 ${
+                                      sel.oddsMovement?.isStrongDrop
+                                        ? "border-amber-500/50"
+                                        : "border-[#1E2531]"
+                                    }`}
                                   >
                                     {/* Selection Header */}
                                     <div className="flex items-start justify-between gap-2">
@@ -667,10 +866,19 @@ export default function MatchesPage() {
                                               {formatPercent(sel.expectedValue, true, true)}
                                             </span>
                                           )}
+                                          {sel.oddsMovement?.isStrongDrop && (
+                                            <OddsMovementIndicator movement={sel.oddsMovement} />
+                                          )}
                                         </div>
-                                        <p className="mt-0.5 text-xs font-semibold text-[#F3F5F7]">
-                                          {sel.label}
-                                        </p>
+                                        <div className="mt-0.5 flex items-center gap-1.5">
+                                          <p className="text-xs font-semibold text-[#F3F5F7]">
+                                            {sel.label}
+                                          </p>
+                                          {sel.oddsMovement &&
+                                            !sel.oddsMovement.isStrongDrop && (
+                                              <OddsMovementIndicator movement={sel.oddsMovement} />
+                                            )}
+                                        </div>
                                       </div>
 
                                       <div className="shrink-0 text-right font-num">

@@ -31,6 +31,19 @@ export type StatsSourceType = "api_football" | "no_vig_market" | "mock";
 
 export type ValueVerdict = "value_bet" | "fair" | "no_value";
 
+export type AutoRefreshIntervalMinutes = 15 | 30 | 60 | 0;
+
+export interface OddsMovement {
+  previousOdds: number;
+  currentOdds: number;
+  /** Percentage change: ((current - previous) / previous) * 100 */
+  deltaPct: number;
+  direction: "down" | "up" | "flat";
+  /** True when odds dropped by 5% or more (deltaPct <= -5) */
+  isStrongDrop: boolean;
+  detectedAt: string;
+}
+
 export interface TeamRecentStats {
   last5: FormResult[];
   /** Win rate in current venue context (home win rate for home team, away win rate for away team) */
@@ -155,6 +168,7 @@ export interface EvaluatedSelection extends BetanoOutcome {
   isSpecialEstimate: boolean;
   minProfitableOdds: number;
   hasCustomOddsOverride?: boolean;
+  oddsMovement?: OddsMovement;
 }
 
 export interface MatchWithAnalysis extends MatchItem {
@@ -170,6 +184,8 @@ export interface MatchWithAnalysis extends MatchItem {
   selections: EvaluatedSelection[];
   bestSelection: EvaluatedSelection | null;
   valueBetCount: number;
+  droppingOddsCount: number;
+  topDroppingSelection: EvaluatedSelection | null;
 }
 
 export interface MatchAnalyzeApiResponse {

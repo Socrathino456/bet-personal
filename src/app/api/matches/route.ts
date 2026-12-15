@@ -186,7 +186,7 @@ async function fetchApiFootballDate(
       "x-apisports-key": apiKey,
     },
     // 30-minute server cache to strictly protect API-Football's 100 req/day quota
-    next: { revalidate: 1800 },
+    next: { revalidate: 900 },
   });
 
   if (!res.ok) {
@@ -222,7 +222,7 @@ async function fetchFixtureExtraOdds(
       headers: {
         "x-apisports-key": apiKey,
       },
-      next: { revalidate: 1800 },
+      next: { revalidate: 900 },
     });
 
     if (!res.ok) return [];
@@ -445,7 +445,7 @@ export async function GET(request: NextRequest) {
     };
     return NextResponse.json(payload, {
       headers: {
-        "Cache-Control": "public, s-maxage=1800, stale-while-revalidate=600",
+        "Cache-Control": "public, s-maxage=900, stale-while-revalidate=300",
       },
     });
   }
@@ -587,7 +587,7 @@ export async function GET(request: NextRequest) {
 
     return NextResponse.json(payload, {
       headers: {
-        "Cache-Control": "public, s-maxage=1800, stale-while-revalidate=600",
+        "Cache-Control": "public, s-maxage=900, stale-while-revalidate=300",
       },
     });
   } catch (error) {

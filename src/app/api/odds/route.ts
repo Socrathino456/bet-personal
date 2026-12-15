@@ -105,7 +105,7 @@ async function fetchActiveOddsSports(oddsApiKey: string): Promise<TheOddsApiSpor
     const url = new URL("https://api.the-odds-api.com/v4/sports/");
     url.searchParams.set("apiKey", oddsApiKey);
     const res = await fetch(url.toString(), {
-      next: { revalidate: 1800 },
+      next: { revalidate: 900 },
     });
     if (!res.ok) return [];
     const data = (await res.json()) as TheOddsApiSport[];
@@ -538,7 +538,7 @@ async function fetchOddsSportEndpoint(
 
   const res = await fetch(url.toString(), {
     // 30-minute server cache to strictly protect free-tier credits
-    next: { revalidate: 1800 },
+    next: { revalidate: 900 },
   });
 
   const remainingQuota = res.headers.get("x-requests-remaining") ?? undefined;
@@ -602,7 +602,7 @@ export async function GET(request: NextRequest) {
     };
     return NextResponse.json(payload, {
       headers: {
-        "Cache-Control": "public, s-maxage=1800, stale-while-revalidate=600",
+        "Cache-Control": "public, s-maxage=900, stale-while-revalidate=300",
       },
     });
   }
@@ -873,7 +873,7 @@ export async function GET(request: NextRequest) {
 
     return NextResponse.json(payload, {
       headers: {
-        "Cache-Control": "public, s-maxage=1800, stale-while-revalidate=600",
+        "Cache-Control": "public, s-maxage=900, stale-while-revalidate=300",
       },
     });
   } catch (error) {
