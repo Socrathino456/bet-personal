@@ -72,11 +72,15 @@ export default function TicketsPage() {
       marketData.matches
         .filter(
           (m) =>
-            m.sport !== "other" &&
-            (settings.includeReferenceOdds ? m.hasOdds : m.oddsSource === "betano")
+            m.onDemandAnalyzed ||
+            (m.sport !== "other" &&
+              (settings.includeReferenceOdds ? m.hasOdds : m.oddsSource === "betano"))
         )
         .flatMap((m) => m.selections)
         .sort((a, b) => {
+          if (Boolean(a.hasCustomOddsOverride) !== Boolean(b.hasCustomOddsOverride)) {
+            return a.hasCustomOddsOverride ? -1 : 1;
+          }
           if (a.isSpecialEstimate !== b.isSpecialEstimate) {
             return a.isSpecialEstimate ? 1 : -1;
           }

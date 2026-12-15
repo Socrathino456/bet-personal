@@ -308,41 +308,112 @@ export function normalizeTeamName(name: string): string {
   return TEAM_ALIAS_MAP[joined] ?? joined;
 }
 
+export function isWithinKickoffProximity(
+  isoA?: string,
+  isoB?: string,
+  maxHours = 3
+): boolean {
+  if (!isoA || !isoB) return true;
+  const a = new Date(isoA).getTime();
+  const b = new Date(isoB).getTime();
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return true;
+  return Math.abs(a - b) <= maxHours * 60 * 60 * 1000;
+}
+
+function levenshteinDistance(a: string, b: string): number {
+  if (a === b) return 0;
+  if (a.length === 0) return b.length;
+  if (b.length === 0) return a.length;
+
+  const dp: number[] = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    let prev = dp[0];
+    dp[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const temp = dp[j];
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      dp[j] = Math.min(dp[j] + 1, dp[j - 1] + 1, prev + cost);
+      prev = temp;
+    }
+  }
+  return dp[b.length];
+}
+
 /**
- * Flexible team matching between API-Football and The Odds API:
- * handles accents, club prefixes/suffixes (FC/CF/SC/Club), aliases, and partial token overlap.
+ * Computes a team similarity score in [0, 1] handling accents, prefixes/suffixes
+ * (FC, CF, CD, UD, Real, Club, CA, SC, AC, AS), aliases, and near-spelling variants.
  */
-export function teamsMatchFlexibly(nameA: string, nameB: string): boolean {
+export function teamSimilarityScore(nameA: string, nameB: string): number {
   const normA = normalizeTeamName(nameA);
   const normB = normalizeTeamName(nameB);
-  if (!normA || !normB) return false;
-  if (normA === normB) return true;
+  if (!normA || !normB) return 0;
+  if (normA === normB) return 1;
 
-  // Substring containment for names like "intermilan" vs "inter" or "arsenal" vs "arsenalfc"
   const shorter = normA.length <= normB.length ? normA : normB;
   const longer = normA.length > normB.length ? normA : normB;
   if (shorter.length >= 4 && longer.includes(shorter)) {
-    return true;
+    return 0.92;
   }
 
-  // Token overlap (e.g., "Brighton Hove Albion" vs "Brighton")
   const tokensA = getNormalizedTeamTokens(nameA);
   const tokensB = getNormalizedTeamTokens(nameB);
-  if (tokensA.length === 0 || tokensB.length === 0) return false;
+  if (tokensA.length === 0 || tokensB.length === 0) return 0;
 
-  const setB = new Set(tokensB);
-  let sharedStrongTokens = 0;
-  for (const tok of tokensA) {
-    if (setB.has(tok) && tok.length >= 4) {
-      sharedStrongTokens += 1;
-    } else if (
-      tok.length >= 5 &&
-      tokensB.some((tb) => tb.length >= 5 && (tb.includes(tok) || tok.includes(tb)))
-    ) {
-      sharedStrongTokens += 1;
-    }
+  let matchedTokens = 0;
+  for (const tokA of tokensA) {
+    const exactOrSub = tokensB.some((tokB) => {
+      if (tokA === tokB) return true;
+      if (tokA.length >= 4 && tokB.length >= 4 && (tokA.includes(tokB) || tokB.includes(tokA))) {
+        return true;
+      }
+      if (tokA.length >= 5 && tokB.length >= 5) {
+        return levenshteinDistance(tokA, tokB) <= 1;
+      }
+      return false;
+    });
+    if (exactOrSub) matchedTokens += 1;
   }
 
-  const minTokens = Math.min(tokensA.length, tokensB.length);
-  return sharedStrongTokens >= 1 && sharedStrongTokens / minTokens >= 0.5;
+  const overlapRatio = matchedTokens / Math.min(tokensA.length, tokensB.length);
+  if (overlapRatio >= 0.5 && matchedTokens >= 1) {
+    return 0.75 + overlapRatio * 0.2;
+  }
+
+  // Whole-string edit similarity for slight spelling variations (e.g. Alaves vs Alavés, Munchen vs Munich)
+  if (shorter.length >= 5) {
+    const dist = levenshteinDistance(normA, normB);
+    const maxLen = Math.max(normA.length, normB.length);
+    const sim = 1 - dist / maxLen;
+    if (sim >= 0.78) return sim;
+  }
+
+  return 0;
+}
+
+/**
+ * Flexible team matching between API-Football and The Odds API:
+ * handles accents, club prefixes/suffixes (FC/CF/CD/UD/Real/Club/CA/SC/AC/AS),
+ * aliases, token similarity, and optional ±3h kickoff window verification.
+ */
+export function teamsMatchFlexibly(nameA: string, nameB: string): boolean {
+  return teamSimilarityScore(nameA, nameB) >= 0.75;
+}
+
+export function fixturesMatchFlexibly(
+  homeA: string,
+  awayA: string,
+  timeA: string | undefined,
+  homeB: string,
+  awayB: string,
+  timeB: string | undefined
+): boolean {
+  if (!isWithinKickoffProximity(timeA, timeB, 3)) return false;
+  const homeSim = teamSimilarityScore(homeA, homeB);
+  const awaySim = teamSimilarityScore(awayA, awayB);
+  // Direct match
+  if (homeSim >= 0.75 && awaySim >= 0.75) return true;
+  // Slightly relaxed when kickoff is within ±3h and one team is an exact/strong match
+  if (homeSim >= 0.9 && awaySim >= 0.65) return true;
+  if (awaySim >= 0.9 && homeSim >= 0.65) return true;
+  return false;
 }

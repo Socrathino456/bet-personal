@@ -29,6 +29,8 @@ export type MatchDayLabel = "Hoy" | "Mañana";
 
 export type StatsSourceType = "api_football" | "no_vig_market" | "mock";
 
+export type ValueVerdict = "value_bet" | "fair" | "no_value";
+
 export interface TeamRecentStats {
   last5: FormResult[];
   /** Win rate in current venue context (home win rate for home team, away win rate for away team) */
@@ -59,6 +61,20 @@ export interface MatchStats {
   home: TeamRecentStats;
   away: TeamRecentStats;
   h2h: HeadToHeadSummary;
+}
+
+export interface OnDemandPrediction {
+  percentHome: number;
+  percentDraw: number;
+  percentAway: number;
+  advice?: string;
+  underOver?: string;
+  goalsHome?: number;
+  goalsAway?: number;
+  homeAvgScored?: number;
+  homeAvgConceded?: number;
+  awayAvgScored?: number;
+  awayAvgConceded?: number;
 }
 
 export interface BetanoOutcome {
@@ -132,6 +148,7 @@ export interface EvaluatedSelection extends BetanoOutcome {
   edge: number;
   expectedValue: number;
   isValueBet: boolean;
+  valueVerdict: ValueVerdict;
   selectionTag: "value_ev" | "high_prob" | "special_verify" | "standard";
   confidenceScore: number;
   reasoning: string;
@@ -145,11 +162,23 @@ export interface MatchWithAnalysis extends MatchItem {
   oddsSource: OddsSourceType;
   bookmakerLabel: string;
   hasOdds: boolean;
+  /** True when user ran on-demand analysis or entered custom Betano odds on this match */
+  onDemandAnalyzed?: boolean;
+  predictionAdvice?: string;
   dayLabel: MatchDayLabel;
   oddsLastUpdated: string | null;
   selections: EvaluatedSelection[];
   bestSelection: EvaluatedSelection | null;
   valueBetCount: number;
+}
+
+export interface MatchAnalyzeApiResponse {
+  fixtureId: string;
+  source: "live" | "mock";
+  updatedAt: string;
+  oddsEntry: BetanoOddsEntry | null;
+  prediction: OnDemandPrediction | null;
+  notice?: string;
 }
 
 export type TicketCode = "A" | "B" | "C";

@@ -46,16 +46,74 @@ interface TheOddsApiEvent {
   bookmakers: TheOddsApiBookmaker[];
 }
 
-// Priority 1 Football leagues + national cups queried only if /upcoming returns few football fixtures
-const TOP_FOOTBALL_KEYS = [
+interface TheOddsApiSport {
+  key: string;
+  group: string;
+  title: string;
+  active: boolean;
+}
+
+// Explicit mapping from API-Football league/cup names to The Odds API sport keys
+const COMPETITION_TO_ODDS_KEY: Record<string, string> = {
+  "copa del rey": "soccer_spain_copa_del_rey",
+  "coppa italia": "soccer_italy_coppa_italia",
+  "fa cup": "soccer_fa_cup",
+  "efl cup": "soccer_england_efl_cup",
+  "league cup": "soccer_england_efl_cup",
+  "carabao cup": "soccer_england_efl_cup",
+  "dfb pokal": "soccer_germany_dfb_pokal",
+  "coupe de france": "soccer_france_coupe_de_france",
+  "la liga": "soccer_spain_la_liga",
+  "laliga": "soccer_spain_la_liga",
+  "premier league": "soccer_epl",
+  "serie a": "soccer_italy_serie_a",
+  "bundesliga": "soccer_germany_bundesliga",
+  "ligue 1": "soccer_france_ligue_one",
+  "uefa champions league": "soccer_uefa_champs_league",
+  "champions league": "soccer_uefa_champs_league",
+  "uefa europa league": "soccer_uefa_europa_league",
+  "uefa europa conference league": "soccer_uefa_europa_conference_league",
+  "copa libertadores": "soccer_conmebol_copa_libertadores",
+  "conmebol libertadores": "soccer_conmebol_copa_libertadores",
+  "copa sudamericana": "soccer_conmebol_copa_sudamericana",
+  "brasileirao": "soccer_brazil_campeonato",
+  "serie a brazil": "soccer_brazil_campeonato",
+  "liga profesional argentina": "soccer_argentina_primera_division",
+  "nba": "basketball_nba",
+};
+
+const PRIORITY_CUP_AND_LEAGUE_KEYS = [
+  "soccer_spain_copa_del_rey",
+  "soccer_italy_coppa_italia",
+  "soccer_fa_cup",
+  "soccer_england_efl_cup",
+  "soccer_germany_dfb_pokal",
+  "soccer_france_coupe_de_france",
   "soccer_epl",
   "soccer_spain_la_liga",
   "soccer_italy_serie_a",
   "soccer_germany_bundesliga",
   "soccer_france_ligue_one",
   "soccer_uefa_champs_league",
+  "soccer_uefa_europa_league",
   "soccer_conmebol_copa_libertadores",
 ];
+
+async function fetchActiveOddsSports(oddsApiKey: string): Promise<TheOddsApiSport[]> {
+  try {
+    // /v4/sports costs 0 quota credits on The Odds API and tells us which cups/leagues are active right now
+    const url = new URL("https://api.the-odds-api.com/v4/sports/");
+    url.searchParams.set("apiKey", oddsApiKey);
+    const res = await fetch(url.toString(), {
+      next: { revalidate: 1800 },
+    });
+    if (!res.ok) return [];
+    const data = (await res.json()) as TheOddsApiSport[];
+    return Array.isArray(data) ? data.filter((s) => s.active) : [];
+  } catch {
+    return [];
+  }
+}
 
 function inferSportFromKey(sportKey: string): SportType {
   if (sportKey.startsWith("soccer_")) return "football";
@@ -81,6 +139,8 @@ function getOddsLeaguePriority(sportKey: string): number {
   if (
     sportKey.includes("copa") ||
     sportKey.includes("cup") ||
+    sportKey.includes("pokal") ||
+    sportKey.includes("coupe") ||
     sportKey.includes("brazil") ||
     sportKey.includes("argentina") ||
     sportKey.includes("peru")
@@ -97,6 +157,11 @@ function inferLeagueName(event: TheOddsApiEvent): string {
   if (event.sport_title) return event.sport_title;
   const key = event.sport_key;
   if (key === "basketball_nba") return "NBA";
+  if (key === "soccer_spain_copa_del_rey") return "Copa del Rey";
+  if (key === "soccer_italy_coppa_italia") return "Coppa Italia";
+  if (key === "soccer_fa_cup") return "FA Cup";
+  if (key === "soccer_england_efl_cup") return "EFL Cup";
+  if (key === "soccer_germany_dfb_pokal") return "DFB Pokal";
   if (key === "soccer_epl") return "Premier League";
   if (key === "soccer_spain_la_liga") return "LaLiga";
   if (key === "soccer_italy_serie_a") return "Serie A";
@@ -543,10 +608,17 @@ export async function GET(request: NextRequest) {
   }
 
   try {
-    // Priority 1 & 3 via /upcoming (h2h,totals) + Priority 2 NBA with h2h,spreads,totals
-    const [upcomingRes, nbaRes] = await Promise.all([
+    const requestedLeaguesParam = request.nextUrl.searchParams.get("leagues") || "";
+    const requestedLeagues = requestedLeaguesParam
+      .split(",")
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+
+    // Priority 1 & 3 via /upcoming + Priority 2 NBA + 0-credit /v4/sports active list
+    const [upcomingRes, nbaRes, activeSports] = await Promise.all([
       fetchOddsSportEndpoint("upcoming", oddsApiKey, "h2h,totals"),
       fetchOddsSportEndpoint("basketball_nba", oddsApiKey, "h2h,spreads,totals"),
+      fetchActiveOddsSports(oddsApiKey),
     ]);
 
     let lastHttpStatus = upcomingRes.httpStatus;
@@ -554,7 +626,6 @@ export async function GET(request: NextRequest) {
     let errorDetail = upcomingRes.errorDetail ?? nbaRes.errorDetail;
 
     const eventMap = new Map<string, TheOddsApiEvent>();
-    // Insert upcoming first, then NBA so NBA events carry full spreads+totals+h2h markets
     for (const ev of upcomingRes.events) {
       eventMap.set(ev.id, ev);
     }
@@ -562,18 +633,51 @@ export async function GET(request: NextRequest) {
       eventMap.set(ev.id, ev);
     }
 
-    // If upcoming returned fewer than 4 football fixtures, supplement with top European/LatAm football keys
-    const currentFootballCount = Array.from(eventMap.values()).filter((e) =>
-      e.sport_key.startsWith("soccer_")
-    ).length;
+    const activeSportKeySet = new Set(activeSports.map((s) => s.key));
+    const alreadyCoveredKeys = new Set(
+      Array.from(eventMap.values()).map((ev) => ev.sport_key)
+    );
 
+    // Dynamically match requested leagues (e.g. Copa del Rey, Coppa Italia) against explicit map + /v4/sports
+    const candidateExtraKeys: string[] = [];
+    const pushExtraKey = (key: string) => {
+      if (!key.startsWith("soccer_")) return;
+      if (alreadyCoveredKeys.has(key) || candidateExtraKeys.includes(key)) return;
+      if (activeSportKeySet.size > 0 && !activeSportKeySet.has(key)) return;
+      candidateExtraKeys.push(key);
+    };
+
+    for (const lgName of requestedLeagues) {
+      const mapped = COMPETITION_TO_ODDS_KEY[lgName];
+      if (mapped) {
+        pushExtraKey(mapped);
+        continue;
+      }
+      // Dynamic title match against /v4/sports active soccer competitions
+      const dynamicMatch = activeSports.find(
+        (s) =>
+          s.key.startsWith("soccer_") &&
+          (s.title.toLowerCase().includes(lgName) || lgName.includes(s.title.toLowerCase()))
+      );
+      if (dynamicMatch) {
+        pushExtraKey(dynamicMatch.key);
+      }
+    }
+
+    // Also include active priority domestic cups & top leagues not yet in /upcoming
+    for (const key of PRIORITY_CUP_AND_LEAGUE_KEYS) {
+      pushExtraKey(key);
+    }
+
+    // Query up to 4 active missing football competitions (cups/leagues) while protecting credits
+    const keysToQuery = candidateExtraKeys.slice(0, 4);
     if (
-      currentFootballCount < 4 &&
+      keysToQuery.length > 0 &&
       upcomingRes.httpStatus !== 401 &&
       upcomingRes.httpStatus !== 429
     ) {
       const extraResults = await Promise.all(
-        TOP_FOOTBALL_KEYS.map((k) => fetchOddsSportEndpoint(k, oddsApiKey, "h2h,totals"))
+        keysToQuery.map((k) => fetchOddsSportEndpoint(k, oddsApiKey, "h2h,totals"))
       );
       for (const r of extraResults) {
         if (r.remainingQuota) remainingQuota = r.remainingQuota;

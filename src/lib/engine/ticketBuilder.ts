@@ -703,3 +703,85 @@ export function calculateParlayMetrics(
     hasSameMatchConflict,
   };
 }
+
+export interface SingleBetRecommendation {
+  recommendedStake: number;
+  fallbackActionStake: number;
+  potentialReturn: number;
+  netProfit: number;
+  kellyPct: number;
+  verdict: EvaluatedSelection["valueVerdict"];
+  verdictLabel: "Value Bet" | "Justa" | "Sin valor";
+}
+
+/**
+ * Computes real-time Fractional Kelly stake, EV verdict, and net potential profit
+ * for ANY single selection whenever the user views or edits the Betano odd.
+ */
+export function computeSingleBetRecommendation(
+  selection: EvaluatedSelection,
+  balance: number,
+  riskProfile: RiskProfile,
+  remainingDailyCap?: number
+): SingleBetRecommendation {
+  const safeBalance = Math.max(0, balance);
+  const cfg = RISK_CONFIGS[riskProfile];
+  const cap =
+    typeof remainingDailyCap === "number" && remainingDailyCap > 0
+      ? remainingDailyCap
+      : roundMoney(safeBalance * cfg.dailyCapPct);
+  const maxSingle = Math.min(cap, roundMoney(safeBalance * cfg.maxSingleStakePct));
+  const baseUnit = roundMoney(safeBalance * cfg.baseUnitPct);
+
+  const kellyFraction = computeFractionalKelly(
+    selection.estimatedProb,
+    selection.odds,
+    cfg.kellyMultiplier,
+    cfg.maxSingleStakePct
+  );
+
+  const verdict = selection.valueVerdict;
+  const verdictLabel =
+    verdict === "value_bet"
+      ? "Value Bet"
+      : verdict === "fair"
+        ? "Justa"
+        : "Sin valor";
+
+  let recommendedStake = 0;
+  if (safeBalance > 0) {
+    if (verdict === "value_bet") {
+      const kellyAmt = roundMoney(safeBalance * kellyFraction);
+      recommendedStake = Math.max(1, Math.min(maxSingle || baseUnit, kellyAmt || baseUnit));
+    } else if (verdict === "fair") {
+      recommendedStake = Math.max(
+        1,
+        Math.min(maxSingle || baseUnit, roundMoney(baseUnit * 0.6))
+      );
+    } else {
+      // Negative EV: Kelly recommends 0 stake (do not bet)
+      recommendedStake = 0;
+    }
+  }
+
+  const fallbackActionStake =
+    recommendedStake > 0
+      ? recommendedStake
+      : safeBalance > 0
+        ? Math.max(1, roundMoney(baseUnit * 0.5))
+        : 0;
+
+  const displayStake = recommendedStake > 0 ? recommendedStake : fallbackActionStake;
+  const potentialReturn = roundMoney(displayStake * selection.odds);
+  const netProfit = roundMoney(potentialReturn - displayStake);
+
+  return {
+    recommendedStake,
+    fallbackActionStake,
+    potentialReturn,
+    netProfit,
+    kellyPct: safeBalance > 0 ? Math.round((recommendedStake / safeBalance) * 1000) / 10 : 0,
+    verdict,
+    verdictLabel,
+  };
+}

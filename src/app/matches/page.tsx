@@ -5,11 +5,14 @@ import Link from "next/link";
 import {
   Activity,
   AlertCircle,
+  Calculator,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
   Clock,
   Filter,
+  Loader2,
   Pencil,
   Plus,
   Search,
@@ -17,9 +20,11 @@ import {
 } from "lucide-react";
 import { useBetStore } from "@/hooks/useBetStore";
 import { getSportLabel } from "@/lib/engine/probabilityEngine";
+import { computeSingleBetRecommendation } from "@/lib/engine/ticketBuilder";
 import {
   formatLocalDateHeader,
   formatLocalTime,
+  formatMoney,
   formatOdds,
   formatPercent,
   getMarketShortBadge,
@@ -56,11 +61,16 @@ const FOOTBALL_MARKET_TABS: Array<{ key: MarketCategory; label: string }> = [
 export default function MatchesPage() {
   const {
     settings,
+    activeBalance,
+    budget,
     marketData,
     slipSelections,
     customOddsOverrides,
+    analyzingMatchIds,
     toggleSlipSelection,
     setCustomOdds,
+    analyzeMatchOnDemand,
+    recordCustomBet,
   } = useBetStore();
 
   const [query, setQuery] = useState("");
@@ -81,7 +91,6 @@ export default function MatchesPage() {
     const set = new Set<string>();
     marketData.matches.forEach((m) => {
       if (sportFilter === "all") {
-        // Keep primary leagues in default league strip without clutter from "other"
         if (m.sport !== "other") set.add(m.league);
       } else if (m.sport === sportFilter) {
         set.add(m.league);
@@ -114,7 +123,6 @@ export default function MatchesPage() {
     onlyValue,
   ]);
 
-  // Strict sport priority: 1. Football -> 2. Basketball (NBA) -> 3. Other
   const groupedBySport = useMemo(() => {
     const sportOrder: SportType[] = ["football", "basketball", "other"];
     return sportOrder
@@ -142,8 +150,14 @@ export default function MatchesPage() {
       .filter((group) => group.leagues.length > 0);
   }, [filteredMatches]);
 
-  const toggleExpand = (matchId: string) => {
-    setExpandedMatchIds((prev) => ({ ...prev, [matchId]: !prev[matchId] }));
+  const handleOpenOrAnalyzeMatch = (match: MatchWithAnalysis) => {
+    const currentlyExpanded = Boolean(expandedMatchIds[match.id]);
+    setExpandedMatchIds((prev) => ({ ...prev, [match.id]: !currentlyExpanded }));
+
+    // Trigger on-demand API-Football /odds + /predictions automatically the first time a no-odds match is opened
+    if (!currentlyExpanded && !match.hasOdds && !match.onDemandAnalyzed) {
+      void analyzeMatchOnDemand(match);
+    }
   };
 
   const getActiveCategory = (matchId: string): MarketCategory =>
@@ -224,7 +238,7 @@ export default function MatchesPage() {
         />
       </div>
 
-      {/* Sport Priority Tabs (1. Fútbol -> 2. NBA -> 3. Otros) + Quick Filters */}
+      {/* Sport Priority Tabs + Quick Filters */}
       <div className="space-y-2">
         <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
           {(
@@ -392,6 +406,7 @@ export default function MatchesPage() {
 
                   {leagueGroup.matches.map((match) => {
                     const isExpanded = Boolean(expandedMatchIds[match.id]);
+                    const isAnalyzing = Boolean(analyzingMatchIds[match.id]);
                     const best = match.bestSelection;
                     const activeCat = getActiveCategory(match.id);
                     const displayedSelections =
@@ -424,7 +439,7 @@ export default function MatchesPage() {
 
                             {match.oddsSource === "betano" ? (
                               <span className="inline-flex items-center rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300 ring-1 ring-emerald-500/35">
-                                Betano
+                                {match.bookmakerLabel.includes("Manual") ? "Betano (Manual)" : "Betano"}
                               </span>
                             ) : match.oddsSource === "reference" ? (
                               <span
@@ -434,8 +449,8 @@ export default function MatchesPage() {
                                 Cuota Ref. Mercado
                               </span>
                             ) : (
-                              <span className="inline-flex items-center rounded-full bg-[#19202B] px-2 py-0.5 text-[10px] font-medium text-[#7F8A9C]">
-                                Sin cuotas
+                              <span className="inline-flex items-center rounded-full bg-amber-500/12 px-2 py-0.5 text-[10px] font-medium text-amber-300 ring-1 ring-amber-500/25">
+                                Análisis bajo demanda
                               </span>
                             )}
                           </div>
@@ -468,15 +483,19 @@ export default function MatchesPage() {
                             </div>
                           </div>
 
-                          {/* Best Market Highlight */}
-                          {match.hasOdds && best && (
+                          {/* Best Market Highlight (shown for EVERY match, with or without API odds!) */}
+                          {best && (
                             <div className="mt-3 flex items-center justify-between gap-2 rounded-xl bg-[#0D1117] px-3 py-2 ring-1 ring-[#1B222D]">
                               <div className="min-w-0">
                                 <div className="flex items-center gap-1.5">
                                   <span className="rounded bg-[#171E29] px-1.5 py-0.2 text-[9px] font-medium text-[#9BA4B2]">
                                     {getMarketShortBadge(best.marketType)}
                                   </span>
-                                  {best.isValueBet ? (
+                                  {best.isSpecialEstimate ? (
+                                    <span className="rounded bg-amber-500/16 px-1.5 py-0.2 text-[9px] font-semibold text-amber-300">
+                                      Proyección
+                                    </span>
+                                  ) : best.isValueBet ? (
                                     <span className="rounded bg-emerald-500/18 px-1.5 py-0.2 font-num text-[9px] font-bold text-emerald-300">
                                       EV+ {formatPercent(best.expectedValue, true, true)}
                                     </span>
@@ -497,42 +516,74 @@ export default function MatchesPage() {
                                     {formatPercent(best.estimatedProb, true)}
                                   </span>
                                   <span className="block text-[10px] text-[#7D8799]">
-                                    Impl. {formatPercent(best.impliedProb, true)}
+                                    {best.isSpecialEstimate
+                                      ? "Cuota mín."
+                                      : `Impl. ${formatPercent(best.impliedProb, true)}`}
                                   </span>
                                 </div>
                                 <span className="rounded-lg bg-[#171E29] px-2 py-1 font-num text-xs font-bold text-amber-300">
-                                  {formatOdds(best.odds)}
+                                  {best.isSpecialEstimate
+                                    ? `≥ ${formatOdds(best.minProfitableOdds)}`
+                                    : formatOdds(best.odds)}
                                 </span>
                               </div>
                             </div>
                           )}
 
-                          {/* Expand / Collapse Markets Button */}
-                          {match.hasOdds && (
-                            <button
-                              type="button"
-                              onClick={() => toggleExpand(match.id)}
-                              className="mt-2.5 flex w-full items-center justify-between rounded-lg px-1 py-1 text-[11px] font-medium text-[#9BA4B2] transition-colors hover:text-[#F3F5F7]"
-                            >
-                              <span>
-                                {isExpanded
-                                  ? "Ocultar mercados y estadísticas"
-                                  : match.sport === "football"
-                                    ? `Ver ${match.selections.length} mercados (1X2, Doble Op., Goles, Córners, Tarjetas, Remates)`
-                                    : `Ver ${match.selections.length} cuotas (${match.bookmakerLabel})`}
-                              </span>
-                              {isExpanded ? (
-                                <ChevronUp className="h-4 w-4 shrink-0" />
+                          {/* Universal Action Button — NEVER blocked even when API odds are missing! */}
+                          <button
+                            type="button"
+                            id={`analyze-match-${match.id}`}
+                            onClick={() => handleOpenOrAnalyzeMatch(match)}
+                            className={`mt-2.5 flex w-full items-center justify-between rounded-xl px-3 py-2 text-xs font-semibold transition-colors ${
+                              !match.hasOdds && !isExpanded
+                                ? "bg-emerald-500/16 text-emerald-300 ring-1 ring-emerald-500/35 hover:bg-emerald-500/22"
+                                : "bg-[#141A24] text-[#C5CCD8] ring-1 ring-[#1F2735] hover:text-[#F3F5F7]"
+                            }`}
+                          >
+                            <span className="flex items-center gap-1.5">
+                              {isAnalyzing ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-400" />
                               ) : (
-                                <ChevronDown className="h-4 w-4 shrink-0" />
+                                <Calculator className="h-3.5 w-3.5 text-emerald-400" />
                               )}
-                            </button>
-                          )}
+                              {isExpanded
+                                ? "Ocultar análisis y calculadora"
+                                : !match.hasOdds
+                                  ? "Analizar y Calcular (Cuota Betano)"
+                                  : `Analizar y Calcular (${match.selections.length} mercados)`}
+                            </span>
+                            {isExpanded ? (
+                              <ChevronUp className="h-4 w-4 shrink-0" />
+                            ) : (
+                              <ChevronDown className="h-4 w-4 shrink-0" />
+                            )}
+                          </button>
                         </div>
 
-                        {/* Expanded Markets & Football Category Tabs */}
-                        {match.hasOdds && isExpanded && (
+                        {/* Universal Expanded Analysis & Real-Time Betano Calculator Panel */}
+                        {isExpanded && (
                           <div className="border-t border-[#1C222D] bg-[#0C1016] p-3.5 space-y-3">
+                            {/* On-demand API-Football Loading / Prediction Banner */}
+                            {isAnalyzing && (
+                              <div className="flex items-center gap-2 rounded-xl bg-emerald-500/10 px-3 py-2 text-[11px] text-emerald-200 ring-1 ring-emerald-500/25">
+                                <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                                <span>
+                                  Consultando cuotas y predicciones en API-Football... Puedes
+                                  ingresar tu cuota de Betano mientras carga.
+                                </span>
+                              </div>
+                            )}
+
+                            {match.predictionAdvice && (
+                              <div className="rounded-xl bg-[#111722] px-3 py-2 text-[11px] text-[#C5CCD8] ring-1 ring-[#20293A]">
+                                <span className="font-semibold text-emerald-400">
+                                  Predicción API-Football:
+                                </span>{" "}
+                                {match.predictionAdvice}
+                              </div>
+                            )}
+
                             {/* Football 3-Category Tab Selector */}
                             {match.sport === "football" && (
                               <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
@@ -564,54 +615,40 @@ export default function MatchesPage() {
                               </div>
                             )}
 
-                            {/* Quick Stat Row */}
-                            {match.statsSource === "no_vig_market" ? (
-                              <div className="rounded-xl bg-[#11151B] px-3 py-2 text-[11px] text-[#8E98A8] ring-1 ring-[#1D2430]">
-                                Probabilidades derivadas con modelo <strong className="text-[#D4DCE7]">no-vig + Poisson</strong> desde {match.bookmakerLabel}.
-                              </div>
-                            ) : (
-                              <div className="grid grid-cols-3 gap-2 rounded-xl bg-[#11151B] p-2.5 text-center font-num text-[11px] ring-1 ring-[#1D2430]">
-                                <div>
-                                  <span className="block text-[10px] text-[#7B8698]">
-                                    Prom. Local
-                                  </span>
-                                  <span className="font-semibold text-[#F3F5F7]">
-                                    {match.stats.home.avgScored.toFixed(1)} /{" "}
-                                    {match.stats.home.avgConceded.toFixed(1)}
-                                  </span>
-                                </div>
-                                <div>
-                                  <span className="block text-[10px] text-[#7B8698]">H2H</span>
-                                  <span className="font-semibold text-[#F3F5F7]">
-                                    {match.stats.h2h.homeWins}-{match.stats.h2h.draws}-
-                                    {match.stats.h2h.awayWins}
-                                  </span>
-                                </div>
-                                <div>
-                                  <span className="block text-[10px] text-[#7B8698]">
-                                    Prom. Visita
-                                  </span>
-                                  <span className="font-semibold text-[#F3F5F7]">
-                                    {match.stats.away.avgScored.toFixed(1)} /{" "}
-                                    {match.stats.away.avgConceded.toFixed(1)}
-                                  </span>
-                                </div>
-                              </div>
-                            )}
-
-                            {/* Market Cards */}
-                            <div className="space-y-2">
+                            {/* Selection Cards with Always-Available Editable Betano Odd + Live Kelly Stake */}
+                            <div className="space-y-2.5">
                               {displayedSelections.map((sel) => {
                                 const inSlip = slipSelections.some(
                                   (item) => item.selectionId === sel.selectionId
                                 );
                                 const overrideVal = customOddsOverrides[sel.selectionId];
+                                const inputDisplayVal =
+                                  overrideVal !== undefined
+                                    ? String(overrideVal)
+                                    : sel.isSpecialEstimate
+                                      ? ""
+                                      : String(sel.odds);
+
+                                const rec = computeSingleBetRecommendation(
+                                  sel,
+                                  activeBalance,
+                                  settings.riskProfile,
+                                  budget.remainingDailyCap
+                                );
+
+                                const verdictColor =
+                                  rec.verdict === "value_bet"
+                                    ? "bg-emerald-500/18 text-emerald-300"
+                                    : rec.verdict === "fair"
+                                      ? "bg-sky-500/18 text-sky-300"
+                                      : "bg-red-500/18 text-red-300";
 
                                 return (
                                   <div
                                     key={sel.selectionId}
-                                    className="rounded-xl border border-[#1E2531] bg-[#11151B] p-2.5 space-y-2"
+                                    className="rounded-xl border border-[#1E2531] bg-[#11151B] p-3 space-y-2.5"
                                   >
+                                    {/* Selection Header */}
                                     <div className="flex items-start justify-between gap-2">
                                       <div className="min-w-0">
                                         <div className="flex flex-wrap items-center gap-1.5">
@@ -620,111 +657,150 @@ export default function MatchesPage() {
                                           </span>
                                           {sel.isSpecialEstimate ? (
                                             <span className="rounded bg-amber-500/16 px-1.5 py-0.5 text-[9px] font-semibold text-amber-300">
-                                              Mercado Especial (Verificar en Betano)
+                                              Verificar en Betano
                                             </span>
-                                          ) : sel.isValueBet ? (
-                                            <span className="rounded bg-emerald-500/18 px-1.5 py-0.5 font-num text-[9px] font-bold text-emerald-300">
-                                              VALUE EV {formatPercent(sel.expectedValue, true, true)}
+                                          ) : (
+                                            <span
+                                              className={`rounded px-1.5 py-0.5 font-num text-[9px] font-bold ${verdictColor}`}
+                                            >
+                                              {rec.verdictLabel}{" "}
+                                              {formatPercent(sel.expectedValue, true, true)}
                                             </span>
-                                          ) : sel.selectionTag === "high_prob" ? (
-                                            <span className="rounded bg-sky-500/18 px-1.5 py-0.5 text-[9px] font-semibold text-sky-300">
-                                              ALTA PROB.
-                                            </span>
-                                          ) : null}
+                                          )}
                                         </div>
                                         <p className="mt-0.5 text-xs font-semibold text-[#F3F5F7]">
                                           {sel.label}
                                         </p>
                                       </div>
 
-                                      <div className="flex shrink-0 items-center gap-2">
-                                        <span className="rounded-lg bg-[#171E29] px-2 py-1 font-num text-xs font-bold text-amber-300">
-                                          {sel.isSpecialEstimate
-                                            ? `≥ ${formatOdds(sel.minProfitableOdds)}`
-                                            : formatOdds(sel.odds)}
+                                      <div className="shrink-0 text-right font-num">
+                                        <span className="block text-[10px] text-[#7D8799]">
+                                          Prob. est.
                                         </span>
-                                        <button
-                                          type="button"
-                                          onClick={() => toggleSlipSelection(sel)}
-                                          aria-label={
-                                            inSlip
-                                              ? "Quitar de la calculadora"
-                                              : "Añadir a la calculadora"
-                                          }
-                                          className={`flex h-7 w-7 items-center justify-center rounded-lg transition-colors ${
-                                            inSlip
-                                              ? "bg-emerald-500 text-[#06130D]"
-                                              : "bg-[#1B222E] text-[#C5CCD8] hover:bg-[#252F40]"
-                                          }`}
-                                        >
-                                          {inSlip ? (
-                                            <Check className="h-3.5 w-3.5" strokeWidth={2.6} />
-                                          ) : (
-                                            <Plus className="h-3.5 w-3.5" strokeWidth={2.4} />
-                                          )}
-                                        </button>
+                                        <span className="text-xs font-bold text-emerald-400">
+                                          {formatPercent(sel.estimatedProb, true)}
+                                        </span>
                                       </div>
                                     </div>
 
-                                    {/* Special Market Minimum Profitable Odds + Editable Betano Odds Input */}
-                                    {(sel.isSpecialEstimate || sel.hasCustomOddsOverride) && (
-                                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[#0B0F15] px-2.5 py-1.5 ring-1 ring-[#1D2533]">
-                                        <span className="text-[10.5px] text-amber-200/90">
-                                          Entrar en Betano si paga{" "}
-                                          <strong className="font-num text-amber-300">
-                                            ≥ {formatOdds(sel.minProfitableOdds)}
+                                    {/* Always-Editable Betano Odd Input + Minimum Profitable Odd */}
+                                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[#0B0F15] px-2.5 py-2 ring-1 ring-[#1D2533]">
+                                      <div className="text-[10.5px] leading-tight">
+                                        <span className="block text-[#9BA4B2]">
+                                          Cuota mín. rentable:
+                                        </span>
+                                        <span className="font-num font-semibold text-amber-300">
+                                          ≥ {formatOdds(sel.minProfitableOdds)}
+                                        </span>
+                                      </div>
+
+                                      <label className="flex items-center gap-1.5 text-[10.5px] text-[#C5CCD8]">
+                                        <Pencil className="h-3 w-3 text-emerald-400" />
+                                        <span>Cuota en Betano</span>
+                                        <input
+                                          type="number"
+                                          inputMode="decimal"
+                                          step="0.01"
+                                          min="1.05"
+                                          placeholder={formatOdds(sel.minProfitableOdds)}
+                                          value={inputDisplayVal}
+                                          onChange={(e) => {
+                                            const raw = e.target.value;
+                                            const v = Number(raw);
+                                            setCustomOdds(
+                                              sel.selectionId,
+                                              raw === "" || !Number.isFinite(v) ? null : v
+                                            );
+                                          }}
+                                          className="w-18 rounded-md border border-[#2B364A] bg-[#121824] px-2 py-1 text-right font-num text-xs font-bold text-amber-300 outline-none focus:border-emerald-500/70"
+                                        />
+                                      </label>
+                                    </div>
+
+                                    {/* Live Quantitative Kelly Calculation Grid */}
+                                    <div className="grid grid-cols-3 gap-1.5 rounded-lg bg-[#0B0F15] p-2 text-center font-num ring-1 ring-[#1A212D]">
+                                      <div>
+                                        <span className="block text-[9.5px] text-[#7D8799]">
+                                          Impl. vs Est.
+                                        </span>
+                                        <span className="mt-0.5 block text-[11px] font-semibold text-[#E2E7EF]">
+                                          {formatPercent(sel.impliedProb, true)} /{" "}
+                                          <strong className="text-emerald-400">
+                                            {formatPercent(sel.estimatedProb, true)}
                                           </strong>
                                         </span>
-                                        <label className="flex items-center gap-1.5 text-[10px] text-[#8E98A8]">
-                                          <Pencil className="h-3 w-3 text-emerald-400" />
-                                          <span>Cuota Betano:</span>
-                                          <input
-                                            type="number"
-                                            inputMode="decimal"
-                                            step="0.01"
-                                            min="1.05"
-                                            placeholder={formatOdds(sel.minProfitableOdds)}
-                                            value={overrideVal ?? ""}
-                                            onChange={(e) => {
-                                              const v = Number(e.target.value);
-                                              setCustomOdds(
-                                                sel.selectionId,
-                                                e.target.value === "" || !Number.isFinite(v)
-                                                  ? null
-                                                  : v
-                                              );
-                                            }}
-                                            className="w-16 rounded border border-[#283244] bg-[#111722] px-1.5 py-0.5 text-right font-num text-[11px] font-semibold text-[#F3F5F7] outline-none focus:border-emerald-500/60"
-                                          />
-                                        </label>
                                       </div>
-                                    )}
-
-                                    <div className="flex items-center justify-between border-t border-[#1A202B] pt-1.5 font-num text-[11px]">
-                                      <span className="text-[#9BA4B2]">
-                                        Prob. real:{" "}
-                                        <strong className="text-emerald-400">
-                                          {formatPercent(sel.estimatedProb, true)}
-                                        </strong>
-                                      </span>
-                                      <span className="text-[#7E899B]">
-                                        {sel.isSpecialEstimate
-                                          ? sel.statProjection || "Proyección Poisson"
-                                          : `Impl. ${formatPercent(sel.impliedProb, true)}`}
-                                      </span>
-                                      {!sel.isSpecialEstimate && (
-                                        <span
-                                          className={
-                                            sel.edge >= 0 ? "text-emerald-400" : "text-[#7E899B]"
-                                          }
-                                        >
-                                          Edge {formatPercent(sel.edge, true, true)}
+                                      <div className="border-x border-[#1C232F]">
+                                        <span className="block text-[9.5px] text-[#7D8799]">
+                                          Stake Kelly
                                         </span>
-                                      )}
+                                        <span
+                                          className={`mt-0.5 block text-[11px] font-bold ${
+                                            rec.recommendedStake > 0
+                                              ? "text-[#F3F5F7]"
+                                              : "text-red-300"
+                                          }`}
+                                        >
+                                          {rec.recommendedStake > 0
+                                            ? formatMoney(rec.recommendedStake, settings.currency)
+                                            : "No apostar"}
+                                        </span>
+                                      </div>
+                                      <div>
+                                        <span className="block text-[9.5px] text-[#7D8799]">
+                                          Ganancia neta
+                                        </span>
+                                        <span className="mt-0.5 block text-[11px] font-bold text-emerald-400">
+                                          +{formatMoney(rec.netProfit, settings.currency)}
+                                        </span>
+                                      </div>
                                     </div>
+
                                     <p className="text-[10px] leading-snug text-[#788396]">
                                       {sel.reasoning}
                                     </p>
+
+                                    {/* Working Action Buttons: + Combinada AND Registrar Apuesta */}
+                                    <div className="grid grid-cols-2 gap-2 pt-0.5">
+                                      <button
+                                        type="button"
+                                        onClick={() => toggleSlipSelection(sel)}
+                                        className={`flex items-center justify-center gap-1 rounded-lg py-1.5 text-[11px] font-semibold transition-colors ${
+                                          inSlip
+                                            ? "bg-amber-400 text-[#090B0E]"
+                                            : "bg-[#18202D] text-[#D4DCE7] hover:bg-[#212C3D]"
+                                        }`}
+                                      >
+                                        {inSlip ? (
+                                          <>
+                                            <Check className="h-3.5 w-3.5" strokeWidth={2.6} />
+                                            En combinada
+                                          </>
+                                        ) : (
+                                          <>
+                                            <Plus className="h-3.5 w-3.5" strokeWidth={2.4} />
+                                            Añadir a Combinada
+                                          </>
+                                        )}
+                                      </button>
+
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          recordCustomBet(
+                                            `${match.homeTeam} vs ${match.awayTeam} · ${sel.label}`,
+                                            [sel],
+                                            rec.fallbackActionStake,
+                                            "CUSTOM"
+                                          )
+                                        }
+                                        disabled={rec.fallbackActionStake <= 0}
+                                        className="flex items-center justify-center gap-1 rounded-lg bg-emerald-500 py-1.5 text-[11px] font-semibold text-[#06130D] transition-colors hover:bg-emerald-400 disabled:opacity-40"
+                                      >
+                                        <CheckCircle2 className="h-3.5 w-3.5" />
+                                        Registrar ({formatMoney(rec.fallbackActionStake, settings.currency)})
+                                      </button>
+                                    </div>
                                   </div>
                                 );
                               })}
