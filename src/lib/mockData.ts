@@ -1,14 +1,16 @@
-import { DEFAULT_TIMEZONE, getDateKeyInTimezone } from "@/lib/formatters";
+import {
+  DEFAULT_TIMEZONE,
+  getDateKeyInTimezone,
+  getTomorrowDateKeyInTimezone,
+} from "@/lib/formatters";
 import type { BetanoOddsEntry, MatchItem } from "@/types/betting";
 
 /**
- * Builds an ISO timestamp for today in America/Lima (UTC-5) at the specified local HH:mm.
- * Ensures mock fixtures always match the current date when deployed on Vercel.
+ * Builds an ISO timestamp for a given Peru date (America/Lima, UTC-5) at HH:mm.
  */
 function buildLimaIso(dateKey: string, hourLima: number, minuteLima: number): string {
   const hh = String(hourLima).padStart(2, "0");
   const mm = String(minuteLima).padStart(2, "0");
-  // America/Lima is permanently UTC-05:00 (no DST)
   return new Date(`${dateKey}T${hh}:${mm}:00-05:00`).toISOString();
 }
 
@@ -16,7 +18,9 @@ export function getMockMatchesForDate(
   dateKey?: string,
   timeZone: string = DEFAULT_TIMEZONE
 ): MatchItem[] {
-  const targetDate = dateKey ?? getDateKeyInTimezone(new Date(), timeZone);
+  const now = new Date();
+  const targetDate = dateKey ?? getDateKeyInTimezone(now, timeZone);
+  const tomorrowDate = getTomorrowDateKeyInTimezone(now, timeZone);
 
   return [
     {
@@ -29,6 +33,8 @@ export function getMockMatchesForDate(
       awayTeam: "Sevilla",
       commenceTime: buildLimaIso(targetDate, 14, 0),
       status: "scheduled",
+      statsSource: "mock",
+      dayLabel: "Hoy",
       stats: {
         home: {
           last5: ["W", "W", "D", "W", "W"],
@@ -57,6 +63,8 @@ export function getMockMatchesForDate(
       awayTeam: "Aston Villa",
       commenceTime: buildLimaIso(targetDate, 15, 0),
       status: "scheduled",
+      statsSource: "mock",
+      dayLabel: "Hoy",
       stats: {
         home: {
           last5: ["W", "W", "W", "D", "W"],
@@ -85,6 +93,8 @@ export function getMockMatchesForDate(
       awayTeam: "Brighton",
       commenceTime: buildLimaIso(targetDate, 15, 30),
       status: "scheduled",
+      statsSource: "mock",
+      dayLabel: "Hoy",
       stats: {
         home: {
           last5: ["W", "D", "W", "W", "W"],
@@ -113,6 +123,8 @@ export function getMockMatchesForDate(
       awayTeam: "Atlético Madrid",
       commenceTime: buildLimaIso(targetDate, 15, 0),
       status: "scheduled",
+      statsSource: "mock",
+      dayLabel: "Hoy",
       stats: {
         home: {
           last5: ["W", "W", "W", "W", "D"],
@@ -141,6 +153,8 @@ export function getMockMatchesForDate(
       awayTeam: "Universitario",
       commenceTime: buildLimaIso(targetDate, 20, 0),
       status: "scheduled",
+      statsSource: "mock",
+      dayLabel: "Hoy",
       stats: {
         home: {
           last5: ["W", "W", "D", "W", "L"],
@@ -167,8 +181,10 @@ export function getMockMatchesForDate(
       leagueCountry: "Perú",
       homeTeam: "Sporting Cristal",
       awayTeam: "FBC Melgar",
-      commenceTime: buildLimaIso(targetDate, 17, 30),
+      commenceTime: buildLimaIso(tomorrowDate, 11, 0),
       status: "scheduled",
+      statsSource: "mock",
+      dayLabel: "Mañana",
       stats: {
         home: {
           last5: ["W", "D", "W", "W", "D"],
@@ -197,6 +213,8 @@ export function getMockMatchesForDate(
       awayTeam: "Miami Heat",
       commenceTime: buildLimaIso(targetDate, 19, 30),
       status: "scheduled",
+      statsSource: "mock",
+      dayLabel: "Hoy",
       stats: {
         home: {
           last5: ["W", "W", "W", "L", "W"],
@@ -225,6 +243,8 @@ export function getMockMatchesForDate(
       awayTeam: "Dallas Mavericks",
       commenceTime: buildLimaIso(targetDate, 20, 0),
       status: "scheduled",
+      statsSource: "mock",
+      dayLabel: "Hoy",
       stats: {
         home: {
           last5: ["W", "W", "W", "W", "L"],
@@ -253,6 +273,8 @@ export function getMockMatchesForDate(
       awayTeam: "Denver Nuggets",
       commenceTime: buildLimaIso(targetDate, 22, 0),
       status: "scheduled",
+      statsSource: "mock",
+      dayLabel: "Hoy",
       stats: {
         home: {
           last5: ["W", "L", "W", "W", "L"],
@@ -281,6 +303,8 @@ export function getMockMatchesForDate(
       awayTeam: "Phoenix Suns",
       commenceTime: buildLimaIso(targetDate, 22, 30),
       status: "scheduled",
+      statsSource: "mock",
+      dayLabel: "Hoy",
       stats: {
         home: {
           last5: ["L", "W", "W", "L", "W"],
@@ -302,14 +326,31 @@ export function getMockMatchesForDate(
   ];
 }
 
-export function getMockBetanoOdds(updatedAt: string = new Date().toISOString()): Record<string, BetanoOddsEntry> {
+export function getMockBetanoOdds(
+  updatedAt: string = new Date().toISOString(),
+  dateKey?: string,
+  timeZone: string = DEFAULT_TIMEZONE
+): Record<string, BetanoOddsEntry> {
+  const matches = getMockMatchesForDate(dateKey, timeZone);
+  const byId = Object.fromEntries(matches.map((m) => [m.id, m]));
+
+  const mkMeta = (id: string) => ({
+    sport: byId[id]?.sport,
+    league: byId[id]?.league,
+    leagueCountry: byId[id]?.leagueCountry,
+    commenceTime: byId[id]?.commenceTime,
+  });
+
   return {
     "fb-laliga-rm-sev": {
       matchId: "fb-laliga-rm-sev",
       homeTeam: "Real Madrid",
       awayTeam: "Sevilla",
       availableOnBetano: true,
+      oddsSource: "betano",
+      bookmakerLabel: "Betano",
       lastUpdated: updatedAt,
+      ...mkMeta("fb-laliga-rm-sev"),
       outcomes: [
         {
           selectionId: "fb-laliga-rm-sev:h2h:home",
@@ -320,6 +361,8 @@ export function getMockBetanoOdds(updatedAt: string = new Date().toISOString()):
           side: "home",
           odds: 1.46,
           bookmaker: "betano",
+          oddsSource: "betano",
+          bookmakerLabel: "Betano",
         },
         {
           selectionId: "fb-laliga-rm-sev:h2h:draw",
@@ -330,6 +373,8 @@ export function getMockBetanoOdds(updatedAt: string = new Date().toISOString()):
           side: "draw",
           odds: 4.55,
           bookmaker: "betano",
+          oddsSource: "betano",
+          bookmakerLabel: "Betano",
         },
         {
           selectionId: "fb-laliga-rm-sev:h2h:away",
@@ -340,6 +385,8 @@ export function getMockBetanoOdds(updatedAt: string = new Date().toISOString()):
           side: "away",
           odds: 6.8,
           bookmaker: "betano",
+          oddsSource: "betano",
+          bookmakerLabel: "Betano",
         },
         {
           selectionId: "fb-laliga-rm-sev:totals:over:2.5",
@@ -351,6 +398,8 @@ export function getMockBetanoOdds(updatedAt: string = new Date().toISOString()):
           point: 2.5,
           odds: 1.78,
           bookmaker: "betano",
+          oddsSource: "betano",
+          bookmakerLabel: "Betano",
         },
         {
           selectionId: "fb-laliga-rm-sev:totals:under:2.5",
@@ -362,6 +411,8 @@ export function getMockBetanoOdds(updatedAt: string = new Date().toISOString()):
           point: 2.5,
           odds: 2.05,
           bookmaker: "betano",
+          oddsSource: "betano",
+          bookmakerLabel: "Betano",
         },
         {
           selectionId: "fb-laliga-rm-sev:spreads:home:-1.5",
@@ -373,6 +424,8 @@ export function getMockBetanoOdds(updatedAt: string = new Date().toISOString()):
           point: -1.5,
           odds: 2.18,
           bookmaker: "betano",
+          oddsSource: "betano",
+          bookmakerLabel: "Betano",
         },
       ],
     },
@@ -381,7 +434,10 @@ export function getMockBetanoOdds(updatedAt: string = new Date().toISOString()):
       homeTeam: "Arsenal",
       awayTeam: "Aston Villa",
       availableOnBetano: true,
+      oddsSource: "betano",
+      bookmakerLabel: "Betano",
       lastUpdated: updatedAt,
+      ...mkMeta("fb-epl-ars-avl"),
       outcomes: [
         {
           selectionId: "fb-epl-ars-avl:h2h:home",
@@ -392,6 +448,8 @@ export function getMockBetanoOdds(updatedAt: string = new Date().toISOString()):
           side: "home",
           odds: 1.62,
           bookmaker: "betano",
+          oddsSource: "betano",
+          bookmakerLabel: "Betano",
         },
         {
           selectionId: "fb-epl-ars-avl:h2h:draw",
@@ -402,6 +460,8 @@ export function getMockBetanoOdds(updatedAt: string = new Date().toISOString()):
           side: "draw",
           odds: 4.1,
           bookmaker: "betano",
+          oddsSource: "betano",
+          bookmakerLabel: "Betano",
         },
         {
           selectionId: "fb-epl-ars-avl:h2h:away",
@@ -412,6 +472,8 @@ export function getMockBetanoOdds(updatedAt: string = new Date().toISOString()):
           side: "away",
           odds: 5.25,
           bookmaker: "betano",
+          oddsSource: "betano",
+          bookmakerLabel: "Betano",
         },
         {
           selectionId: "fb-epl-ars-avl:totals:over:2.5",
@@ -423,17 +485,8 @@ export function getMockBetanoOdds(updatedAt: string = new Date().toISOString()):
           point: 2.5,
           odds: 1.82,
           bookmaker: "betano",
-        },
-        {
-          selectionId: "fb-epl-ars-avl:spreads:home:-1.0",
-          matchId: "fb-epl-ars-avl",
-          marketType: "spreads",
-          label: "Arsenal -1.0 (AH)",
-          shortLabel: "ARS -1.0",
-          side: "home",
-          point: -1.0,
-          odds: 2.02,
-          bookmaker: "betano",
+          oddsSource: "betano",
+          bookmakerLabel: "Betano",
         },
       ],
     },
@@ -442,7 +495,10 @@ export function getMockBetanoOdds(updatedAt: string = new Date().toISOString()):
       homeTeam: "Manchester City",
       awayTeam: "Brighton",
       availableOnBetano: true,
+      oddsSource: "betano",
+      bookmakerLabel: "Betano",
       lastUpdated: updatedAt,
+      ...mkMeta("fb-epl-mci-bha"),
       outcomes: [
         {
           selectionId: "fb-epl-mci-bha:h2h:home",
@@ -453,6 +509,8 @@ export function getMockBetanoOdds(updatedAt: string = new Date().toISOString()):
           side: "home",
           odds: 1.5,
           bookmaker: "betano",
+          oddsSource: "betano",
+          bookmakerLabel: "Betano",
         },
         {
           selectionId: "fb-epl-mci-bha:totals:over:2.5",
@@ -464,17 +522,8 @@ export function getMockBetanoOdds(updatedAt: string = new Date().toISOString()):
           point: 2.5,
           odds: 1.58,
           bookmaker: "betano",
-        },
-        {
-          selectionId: "fb-epl-mci-bha:totals:over:3.5",
-          matchId: "fb-epl-mci-bha",
-          marketType: "totals",
-          label: "Más de 3.5 goles",
-          shortLabel: "Over 3.5",
-          side: "over",
-          point: 3.5,
-          odds: 2.42,
-          bookmaker: "betano",
+          oddsSource: "betano",
+          bookmakerLabel: "Betano",
         },
         {
           selectionId: "fb-epl-mci-bha:spreads:home:-1.5",
@@ -486,6 +535,8 @@ export function getMockBetanoOdds(updatedAt: string = new Date().toISOString()):
           point: -1.5,
           odds: 2.25,
           bookmaker: "betano",
+          oddsSource: "betano",
+          bookmakerLabel: "Betano",
         },
       ],
     },
@@ -494,7 +545,10 @@ export function getMockBetanoOdds(updatedAt: string = new Date().toISOString()):
       homeTeam: "Inter de Milán",
       awayTeam: "Atlético Madrid",
       availableOnBetano: true,
+      oddsSource: "betano",
+      bookmakerLabel: "Betano",
       lastUpdated: updatedAt,
+      ...mkMeta("fb-ucl-int-atl"),
       outcomes: [
         {
           selectionId: "fb-ucl-int-atl:h2h:home",
@@ -505,6 +559,8 @@ export function getMockBetanoOdds(updatedAt: string = new Date().toISOString()):
           side: "home",
           odds: 1.88,
           bookmaker: "betano",
+          oddsSource: "betano",
+          bookmakerLabel: "Betano",
         },
         {
           selectionId: "fb-ucl-int-atl:h2h:draw",
@@ -515,6 +571,8 @@ export function getMockBetanoOdds(updatedAt: string = new Date().toISOString()):
           side: "draw",
           odds: 3.45,
           bookmaker: "betano",
+          oddsSource: "betano",
+          bookmakerLabel: "Betano",
         },
         {
           selectionId: "fb-ucl-int-atl:totals:under:2.5",
@@ -526,17 +584,8 @@ export function getMockBetanoOdds(updatedAt: string = new Date().toISOString()):
           point: 2.5,
           odds: 1.76,
           bookmaker: "betano",
-        },
-        {
-          selectionId: "fb-ucl-int-atl:totals:over:2.5",
-          matchId: "fb-ucl-int-atl",
-          marketType: "totals",
-          label: "Más de 2.5 goles",
-          shortLabel: "Over 2.5",
-          side: "over",
-          point: 2.5,
-          odds: 2.08,
-          bookmaker: "betano",
+          oddsSource: "betano",
+          bookmakerLabel: "Betano",
         },
       ],
     },
@@ -544,8 +593,11 @@ export function getMockBetanoOdds(updatedAt: string = new Date().toISOString()):
       matchId: "fb-liga1-ali-uni",
       homeTeam: "Alianza Lima",
       awayTeam: "Universitario",
-      availableOnBetano: true,
+      availableOnBetano: false,
+      oddsSource: "reference",
+      bookmakerLabel: "Ref. Mercado (5 casas)",
       lastUpdated: updatedAt,
+      ...mkMeta("fb-liga1-ali-uni"),
       outcomes: [
         {
           selectionId: "fb-liga1-ali-uni:h2h:home",
@@ -555,7 +607,9 @@ export function getMockBetanoOdds(updatedAt: string = new Date().toISOString()):
           shortLabel: "1 · Alianza",
           side: "home",
           odds: 2.38,
-          bookmaker: "betano",
+          bookmaker: "consensus",
+          oddsSource: "reference",
+          bookmakerLabel: "Ref. Mercado (5 casas)",
         },
         {
           selectionId: "fb-liga1-ali-uni:h2h:draw",
@@ -565,17 +619,9 @@ export function getMockBetanoOdds(updatedAt: string = new Date().toISOString()):
           shortLabel: "X · Empate",
           side: "draw",
           odds: 3.1,
-          bookmaker: "betano",
-        },
-        {
-          selectionId: "fb-liga1-ali-uni:h2h:away",
-          matchId: "fb-liga1-ali-uni",
-          marketType: "h2h",
-          label: "Universitario gana",
-          shortLabel: "2 · Universitario",
-          side: "away",
-          odds: 3.05,
-          bookmaker: "betano",
+          bookmaker: "consensus",
+          oddsSource: "reference",
+          bookmakerLabel: "Ref. Mercado (5 casas)",
         },
         {
           selectionId: "fb-liga1-ali-uni:totals:under:2.5",
@@ -586,17 +632,21 @@ export function getMockBetanoOdds(updatedAt: string = new Date().toISOString()):
           side: "under",
           point: 2.5,
           odds: 1.66,
-          bookmaker: "betano",
+          bookmaker: "consensus",
+          oddsSource: "reference",
+          bookmakerLabel: "Ref. Mercado (5 casas)",
         },
       ],
     },
-    // Intentionally NOT listed on Betano to showcase availability badge & filter
     "fb-liga1-cri-mel": {
       matchId: "fb-liga1-cri-mel",
       homeTeam: "Sporting Cristal",
       awayTeam: "FBC Melgar",
       availableOnBetano: false,
+      oddsSource: "none",
+      bookmakerLabel: "Sin cuotas",
       lastUpdated: updatedAt,
+      ...mkMeta("fb-liga1-cri-mel"),
       outcomes: [],
     },
     "nba-bos-mia": {
@@ -604,7 +654,10 @@ export function getMockBetanoOdds(updatedAt: string = new Date().toISOString()):
       homeTeam: "Boston Celtics",
       awayTeam: "Miami Heat",
       availableOnBetano: true,
+      oddsSource: "betano",
+      bookmakerLabel: "Betano",
       lastUpdated: updatedAt,
+      ...mkMeta("nba-bos-mia"),
       outcomes: [
         {
           selectionId: "nba-bos-mia:h2h:home",
@@ -615,28 +668,8 @@ export function getMockBetanoOdds(updatedAt: string = new Date().toISOString()):
           side: "home",
           odds: 1.38,
           bookmaker: "betano",
-        },
-        {
-          selectionId: "nba-bos-mia:spreads:home:-7.5",
-          matchId: "nba-bos-mia",
-          marketType: "spreads",
-          label: "Boston Celtics -7.5",
-          shortLabel: "BOS -7.5",
-          side: "home",
-          point: -7.5,
-          odds: 1.92,
-          bookmaker: "betano",
-        },
-        {
-          selectionId: "nba-bos-mia:spreads:away:+7.5",
-          matchId: "nba-bos-mia",
-          marketType: "spreads",
-          label: "Miami Heat +7.5",
-          shortLabel: "MIA +7.5",
-          side: "away",
-          point: 7.5,
-          odds: 1.9,
-          bookmaker: "betano",
+          oddsSource: "betano",
+          bookmakerLabel: "Betano",
         },
         {
           selectionId: "nba-bos-mia:totals:under:224.5",
@@ -648,17 +681,8 @@ export function getMockBetanoOdds(updatedAt: string = new Date().toISOString()):
           point: 224.5,
           odds: 1.93,
           bookmaker: "betano",
-        },
-        {
-          selectionId: "nba-bos-mia:totals:over:224.5",
-          matchId: "nba-bos-mia",
-          marketType: "totals",
-          label: "Más de 224.5 pts",
-          shortLabel: "Over 224.5",
-          side: "over",
-          point: 224.5,
-          odds: 1.88,
-          bookmaker: "betano",
+          oddsSource: "betano",
+          bookmakerLabel: "Betano",
         },
       ],
     },
@@ -667,7 +691,10 @@ export function getMockBetanoOdds(updatedAt: string = new Date().toISOString()):
       homeTeam: "Oklahoma City Thunder",
       awayTeam: "Dallas Mavericks",
       availableOnBetano: true,
+      oddsSource: "betano",
+      bookmakerLabel: "Betano",
       lastUpdated: updatedAt,
+      ...mkMeta("nba-okc-dal"),
       outcomes: [
         {
           selectionId: "nba-okc-dal:h2h:home",
@@ -678,17 +705,8 @@ export function getMockBetanoOdds(updatedAt: string = new Date().toISOString()):
           side: "home",
           odds: 1.48,
           bookmaker: "betano",
-        },
-        {
-          selectionId: "nba-okc-dal:spreads:home:-5.5",
-          matchId: "nba-okc-dal",
-          marketType: "spreads",
-          label: "OKC Thunder -5.5",
-          shortLabel: "OKC -5.5",
-          side: "home",
-          point: -5.5,
-          odds: 1.95,
-          bookmaker: "betano",
+          oddsSource: "betano",
+          bookmakerLabel: "Betano",
         },
         {
           selectionId: "nba-okc-dal:totals:under:228.5",
@@ -700,6 +718,8 @@ export function getMockBetanoOdds(updatedAt: string = new Date().toISOString()):
           point: 228.5,
           odds: 1.91,
           bookmaker: "betano",
+          oddsSource: "betano",
+          bookmakerLabel: "Betano",
         },
       ],
     },
@@ -707,8 +727,11 @@ export function getMockBetanoOdds(updatedAt: string = new Date().toISOString()):
       matchId: "nba-lal-den",
       homeTeam: "Los Angeles Lakers",
       awayTeam: "Denver Nuggets",
-      availableOnBetano: true,
+      availableOnBetano: false,
+      oddsSource: "reference",
+      bookmakerLabel: "Ref. Mercado (7 casas)",
       lastUpdated: updatedAt,
+      ...mkMeta("nba-lal-den"),
       outcomes: [
         {
           selectionId: "nba-lal-den:h2h:away",
@@ -718,7 +741,9 @@ export function getMockBetanoOdds(updatedAt: string = new Date().toISOString()):
           shortLabel: "DEN ML",
           side: "away",
           odds: 2.12,
-          bookmaker: "betano",
+          bookmaker: "consensus",
+          oddsSource: "reference",
+          bookmakerLabel: "Ref. Mercado (7 casas)",
         },
         {
           selectionId: "nba-lal-den:h2h:home",
@@ -728,7 +753,9 @@ export function getMockBetanoOdds(updatedAt: string = new Date().toISOString()):
           shortLabel: "LAL ML",
           side: "home",
           odds: 1.76,
-          bookmaker: "betano",
+          bookmaker: "consensus",
+          oddsSource: "reference",
+          bookmakerLabel: "Ref. Mercado (7 casas)",
         },
         {
           selectionId: "nba-lal-den:totals:over:228.5",
@@ -739,28 +766,21 @@ export function getMockBetanoOdds(updatedAt: string = new Date().toISOString()):
           side: "over",
           point: 228.5,
           odds: 1.9,
-          bookmaker: "betano",
-        },
-        {
-          selectionId: "nba-lal-den:spreads:away:+2.5",
-          matchId: "nba-lal-den",
-          marketType: "spreads",
-          label: "Denver Nuggets +2.5",
-          shortLabel: "DEN +2.5",
-          side: "away",
-          point: 2.5,
-          odds: 1.88,
-          bookmaker: "betano",
+          bookmaker: "consensus",
+          oddsSource: "reference",
+          bookmakerLabel: "Ref. Mercado (7 casas)",
         },
       ],
     },
-    // Second match intentionally NOT listed on Betano
     "nba-gsw-phx": {
       matchId: "nba-gsw-phx",
       homeTeam: "Golden State Warriors",
       awayTeam: "Phoenix Suns",
       availableOnBetano: false,
+      oddsSource: "none",
+      bookmakerLabel: "Sin cuotas",
       lastUpdated: updatedAt,
+      ...mkMeta("nba-gsw-phx"),
       outcomes: [],
     },
   };

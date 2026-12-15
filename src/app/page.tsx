@@ -15,7 +15,7 @@ import {
   Wallet,
 } from "lucide-react";
 import { useBetStore } from "@/hooks/useBetStore";
-import { getAllValueBets } from "@/lib/engine/probabilityEngine";
+import { getAllValueBets, getTopOpportunities } from "@/lib/engine/probabilityEngine";
 import { RISK_CONFIGS } from "@/lib/engine/ticketBuilder";
 import {
   formatLocalDateHeader,
@@ -51,14 +51,14 @@ export default function DashboardPage() {
 
   const balanceInput = balanceDraft ?? String(activeBalance);
 
-  const betanoCount = useMemo(
-    () => marketData.matches.filter((m) => m.availableOnBetano).length,
+  const playableOddsCount = useMemo(
+    () => marketData.matches.filter((m) => m.hasOdds).length,
     [marketData.matches]
   );
 
-  const topValueBets = useMemo(
-    () => getAllValueBets(marketData.matches).slice(0, 3),
-    [marketData.matches]
+  const topOpportunities = useMemo(
+    () => getTopOpportunities(marketData.matches, settings.includeReferenceOdds, 3),
+    [marketData.matches, settings.includeReferenceOdds]
   );
 
   const handleBalanceSubmit = (e: React.FormEvent) => {
@@ -422,22 +422,26 @@ export default function DashboardPage() {
           href="/matches"
           className="surface-card rounded-2xl p-3 transition-colors hover:border-[#2C3647]"
         >
-          <span className="block text-[11px] text-[#838D9E]">Partidos hoy</span>
+          <span className="block text-[11px] text-[#838D9E]">Partidos PET</span>
           <span className="mt-1 block font-num text-xl font-bold text-[#F3F5F7]">
             {marketData.loading ? "…" : marketData.matches.length}
           </span>
-          <span className="mt-0.5 block text-[10px] text-[#6E798B]">Fútbol y NBA</span>
+          <span className="mt-0.5 block text-[10px] text-[#6E798B]">
+            {marketData.diagnostics.windowExtended24h ? "Próx. 24h" : "Hoy Perú"}
+          </span>
         </Link>
 
         <Link
           href="/matches"
           className="surface-card rounded-2xl p-3 transition-colors hover:border-[#2C3647]"
         >
-          <span className="block text-[11px] text-[#838D9E]">En Betano</span>
+          <span className="block text-[11px] text-[#838D9E]">Con cuotas</span>
           <span className="mt-1 block font-num text-xl font-bold text-amber-400">
-            {marketData.loading ? "…" : betanoCount}
+            {marketData.loading ? "…" : playableOddsCount}
           </span>
-          <span className="mt-0.5 block text-[10px] text-[#6E798B]">Cuotas activas</span>
+          <span className="mt-0.5 block font-num text-[10px] text-[#6E798B]">
+            {marketData.diagnostics.betanoCount} Bet · {marketData.diagnostics.referenceCount} Ref
+          </span>
         </Link>
 
         <Link
@@ -446,18 +450,24 @@ export default function DashboardPage() {
         >
           <span className="block text-[11px] text-[#838D9E]">Value EV+</span>
           <span className="mt-1 block font-num text-xl font-bold text-emerald-400">
-            {marketData.loading ? "…" : getAllValueBets(marketData.matches).length}
+            {marketData.loading
+              ? "…"
+              : getAllValueBets(marketData.matches, settings.includeReferenceOdds).length}
           </span>
           <span className="mt-0.5 block text-[10px] text-[#6E798B]">Detectadas</span>
         </Link>
       </section>
 
-      {/* Top Value Bets Preview */}
+      {/* Top Opportunities Preview (EV+ or Alta Probabilidad fallback) */}
       <section className="surface-card rounded-2xl p-4">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
             <Sparkles className="h-4 w-4 text-emerald-400" />
-            <h2 className="text-sm font-semibold text-[#F3F5F7]">Top Value Bets (EV+)</h2>
+            <h2 className="text-sm font-semibold text-[#F3F5F7]">
+              {topOpportunities.isFallbackHighProb
+                ? "Top Alta Probabilidad"
+                : "Top Value Bets (EV+)"}
+            </h2>
           </div>
           <Link
             href="/tickets"
@@ -478,12 +488,12 @@ export default function DashboardPage() {
                 />
               ))}
             </div>
-          ) : topValueBets.length === 0 ? (
+          ) : topOpportunities.selections.length === 0 ? (
             <p className="text-xs text-[#838D9E]">
-              Sin oportunidades EV+ detectadas en este corte. Revisa la pestaña de Partidos.
+              Sin cuotas disponibles en este corte. Revisa el diagnóstico en la pestaña Partidos.
             </p>
           ) : (
-            topValueBets.map((sel) => (
+            topOpportunities.selections.map((sel) => (
               <div
                 key={sel.selectionId}
                 className="flex items-center justify-between gap-3 rounded-xl bg-[#0D1117] px-3 py-2.5 ring-1 ring-[#1C232E]"
@@ -492,20 +502,37 @@ export default function DashboardPage() {
                   <div className="flex items-center gap-1.5 text-[10px] text-[#7E899B]">
                     <span className="truncate">{sel.league}</span>
                     <span>·</span>
-                    <span className="font-num">
-                      {formatLocalTime(sel.commenceTime, settings.timezone)}
+                    <span className="shrink-0 font-num">
+                      {sel.dayLabel} {formatLocalTime(sel.commenceTime, settings.timezone)}
                     </span>
                   </div>
-                  <p className="truncate text-xs font-semibold text-[#F3F5F7]">
-                    {sel.label}
-                  </p>
+                  <div className="mt-0.5 flex items-center gap-1.5">
+                    <p className="truncate text-xs font-semibold text-[#F3F5F7]">
+                      {sel.label}
+                    </p>
+                    <span
+                      className={`shrink-0 rounded px-1 py-0.2 text-[9px] font-semibold ${
+                        sel.oddsSource === "betano"
+                          ? "bg-emerald-500/15 text-emerald-300"
+                          : "bg-sky-500/15 text-sky-300"
+                      }`}
+                    >
+                      {sel.oddsSource === "betano" ? "Betano" : "Ref."}
+                    </span>
+                  </div>
                   <p className="truncate text-[11px] text-[#8E98A8]">{sel.matchLabel}</p>
                 </div>
 
                 <div className="shrink-0 text-right">
-                  <span className="inline-block rounded-md bg-emerald-500/15 px-1.5 py-0.5 font-num text-[10px] font-semibold text-emerald-300">
-                    EV {formatPercent(sel.expectedValue, true, true)}
-                  </span>
+                  {sel.isValueBet ? (
+                    <span className="inline-block rounded-md bg-emerald-500/15 px-1.5 py-0.5 font-num text-[10px] font-semibold text-emerald-300">
+                      EV {formatPercent(sel.expectedValue, true, true)}
+                    </span>
+                  ) : (
+                    <span className="inline-block rounded-md bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-sky-300">
+                      Alta Prob.
+                    </span>
+                  )}
                   <div className="mt-1 flex items-center justify-end gap-1.5 font-num text-xs">
                     <span className="text-[#8E98A8]">
                       {formatPercent(sel.estimatedProb, true)}

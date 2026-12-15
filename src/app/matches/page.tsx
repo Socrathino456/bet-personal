@@ -3,6 +3,8 @@
 import React, { useMemo, useState } from "react";
 import Link from "next/link";
 import {
+  Activity,
+  AlertCircle,
   Check,
   ChevronDown,
   ChevronUp,
@@ -50,6 +52,7 @@ export default function MatchesPage() {
   const [sportFilter, setSportFilter] = useState<"all" | SportType>("all");
   const [leagueFilter, setLeagueFilter] = useState<string>("all");
   const [onlyBetano, setOnlyBetano] = useState(false);
+  const [onlyWithOdds, setOnlyWithOdds] = useState(false);
   const [onlyValue, setOnlyValue] = useState(false);
   const [expandedMatchIds, setExpandedMatchIds] = useState<Record<string, boolean>>({});
 
@@ -68,7 +71,8 @@ export default function MatchesPage() {
     return marketData.matches.filter((match) => {
       if (sportFilter !== "all" && match.sport !== sportFilter) return false;
       if (leagueFilter !== "all" && match.league !== leagueFilter) return false;
-      if (onlyBetano && !match.availableOnBetano) return false;
+      if (onlyBetano && match.oddsSource !== "betano") return false;
+      if (onlyWithOdds && !match.hasOdds) return false;
       if (onlyValue && match.valueBetCount === 0) return false;
       if (q) {
         const haystack = `${match.homeTeam} ${match.awayTeam} ${match.league} ${match.leagueCountry}`.toLowerCase();
@@ -76,9 +80,16 @@ export default function MatchesPage() {
       }
       return true;
     });
-  }, [marketData.matches, query, sportFilter, leagueFilter, onlyBetano, onlyValue]);
+  }, [
+    marketData.matches,
+    query,
+    sportFilter,
+    leagueFilter,
+    onlyBetano,
+    onlyWithOdds,
+    onlyValue,
+  ]);
 
-  // Group by Sport -> League
   const groupedBySport = useMemo(() => {
     const sportOrder: SportType[] = ["football", "basketball"];
     return sportOrder
@@ -110,13 +121,21 @@ export default function MatchesPage() {
     setExpandedMatchIds((prev) => ({ ...prev, [matchId]: !prev[matchId] }));
   };
 
+  const diag = marketData.diagnostics;
+  const apiErrorReason =
+    diag.oddsApi?.status === "error"
+      ? diag.oddsApi.errorDetail
+      : diag.matchesApi?.status === "error"
+        ? diag.matchesApi.errorDetail
+        : marketData.error;
+
   return (
     <div className="space-y-4">
       {/* Header */}
       <section className="flex items-end justify-between">
         <div>
           <p className="text-xs font-medium tracking-wide text-[#838D9E] uppercase">
-            Escáner · {formatLocalDateHeader(marketData.dateKey)}
+            Escáner · {formatLocalDateHeader(marketData.dateKey)} (PET)
           </p>
           <h1 className="mt-0.5 text-xl font-semibold tracking-tight text-[#F3F5F7]">
             Partidos de Hoy
@@ -125,6 +144,43 @@ export default function MatchesPage() {
         <span className="font-num text-xs text-[#8E98A8]">
           {filteredMatches.length} de {marketData.matches.length}
         </span>
+      </section>
+
+      {/* Discreet Backend Diagnostic Strip */}
+      <section
+        id="matches-diagnostics-bar"
+        className="rounded-xl border border-[#1E2531] bg-[#0E131A] px-3 py-2 text-[11px]"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+          <div className="flex items-center gap-1.5 text-[#C5CCD8]">
+            <Activity className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+            <span className="font-num">
+              {marketData.loading
+                ? "Sincronizando cartelera (America/Lima)..."
+                : `${marketData.matches.length} partidos (PET) · ${diag.betanoCount} Betano / ${diag.referenceCount} Ref.`}
+            </span>
+          </div>
+
+          {!marketData.loading && (
+            <div className="flex items-center gap-1.5 font-num text-[10px] text-[#7F8A9C]">
+              {diag.windowExtended24h && (
+                <span className="rounded bg-[#171E29] px-1.5 py-0.5 text-[#B4BDCB]">
+                  Ventana 24h
+                </span>
+              )}
+              {diag.oddsApi?.remainingQuota && (
+                <span>Cuota API: {diag.oddsApi.remainingQuota}</span>
+              )}
+            </div>
+          )}
+        </div>
+
+        {apiErrorReason && (
+          <div className="mt-1.5 flex items-start gap-1.5 border-t border-[#1C232F] pt-1.5 text-[10.5px] text-amber-300">
+            <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span className="leading-snug">{apiErrorReason}</span>
+          </div>
+        )}
       </section>
 
       {/* Search Bar */}
@@ -160,13 +216,26 @@ export default function MatchesPage() {
               }}
               className={`shrink-0 rounded-full px-3 py-1.5 text-xs font-medium transition-colors ${
                 sportFilter === item.key
-                  ? "bg-emerald-500 text-[#06130D] font-semibold"
+                  ? "bg-emerald-500 font-semibold text-[#06130D]"
                   : "bg-[#11151B] text-[#9BA4B2] ring-1 ring-[#1F2631] hover:text-[#F3F5F7]"
               }`}
             >
               {item.label}
             </button>
           ))}
+
+          <button
+            type="button"
+            id="filter-with-odds"
+            onClick={() => setOnlyWithOdds((v) => !v)}
+            className={`shrink-0 rounded-full px-3 py-1.5 text-xs font-medium transition-colors ${
+              onlyWithOdds
+                ? "bg-sky-500/20 text-sky-300 ring-1 ring-sky-500/45"
+                : "bg-[#11151B] text-[#9BA4B2] ring-1 ring-[#1F2631] hover:text-[#F3F5F7]"
+            }`}
+          >
+            Con cuotas
+          </button>
 
           <button
             type="button"
@@ -229,12 +298,13 @@ export default function MatchesPage() {
         )}
       </div>
 
-      {/* Floating Slip Shortcut Bar when selections are active */}
+      {/* Floating Slip Shortcut Bar */}
       {slipSelections.length > 0 && (
         <div className="flex items-center justify-between rounded-xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5">
           <div className="text-xs">
             <span className="font-semibold text-amber-300">
-              {slipSelections.length} {slipSelections.length === 1 ? "selección" : "selecciones"}
+              {slipSelections.length}{" "}
+              {slipSelections.length === 1 ? "selección" : "selecciones"}
             </span>{" "}
             <span className="text-[#D4DCE7]">en tu calculadora</span>
           </div>
@@ -260,7 +330,7 @@ export default function MatchesPage() {
             No hay partidos con estos filtros
           </p>
           <p className="mt-1 text-xs text-[#838D9E]">
-            Prueba limpiando la búsqueda o desactivando el filtro de liga.
+            Prueba limpiando la búsqueda o desactivando el filtro &ldquo;Solo Betano&rdquo;.
           </p>
         </div>
       ) : (
@@ -299,28 +369,37 @@ export default function MatchesPage() {
                         className="surface-card overflow-hidden rounded-2xl transition-colors"
                       >
                         <div className="p-3.5">
-                          {/* Top Row: Time + Betano Availability Badge */}
+                          {/* Top Row: Day + Peru Time + Odds Source Badge */}
                           <div className="flex items-center justify-between gap-2">
                             <div className="flex items-center gap-1.5 font-num text-[11px] text-[#8E98A8]">
                               <Clock className="h-3 w-3 text-[#6E798B]" />
-                              <span>{formatLocalTime(match.commenceTime, settings.timezone)}</span>
-                              <span className="text-[#4B5565]">·</span>
-                              <span className="capitalize">
-                                {match.status === "scheduled"
-                                  ? "Programado"
-                                  : match.status === "live"
-                                    ? "En vivo"
-                                    : "Finalizado"}
+                              <span
+                                className={
+                                  match.dayLabel === "Hoy"
+                                    ? "font-semibold text-[#D4DCE7]"
+                                    : "text-amber-300"
+                                }
+                              >
+                                {match.dayLabel}
                               </span>
+                              <span className="text-[#4B5565]">·</span>
+                              <span>{formatLocalTime(match.commenceTime, settings.timezone)}</span>
                             </div>
 
-                            {match.availableOnBetano ? (
-                              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/14 px-2 py-0.5 text-[10px] font-semibold text-emerald-300 ring-1 ring-emerald-500/30">
-                                Disponible en Betano
+                            {match.oddsSource === "betano" ? (
+                              <span className="inline-flex items-center rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300 ring-1 ring-emerald-500/35">
+                                Betano
+                              </span>
+                            ) : match.oddsSource === "reference" ? (
+                              <span
+                                title={match.bookmakerLabel}
+                                className="inline-flex items-center rounded-full bg-sky-500/15 px-2 py-0.5 text-[10px] font-semibold text-sky-300 ring-1 ring-sky-500/30"
+                              >
+                                Cuota Ref. Mercado
                               </span>
                             ) : (
                               <span className="inline-flex items-center rounded-full bg-[#19202B] px-2 py-0.5 text-[10px] font-medium text-[#7F8A9C]">
-                                No listado en Betano
+                                Sin cuotas
                               </span>
                             )}
                           </div>
@@ -331,37 +410,45 @@ export default function MatchesPage() {
                               <span className="truncate text-sm font-semibold text-[#F3F5F7]">
                                 {match.homeTeam}
                               </span>
-                              <div className="flex items-center gap-1">
-                                {match.stats.home.last5.map((r, i) => (
-                                  <FormBadge key={`h-${i}`} result={r} />
-                                ))}
-                              </div>
+                              {match.stats.home.last5.length > 0 && (
+                                <div className="flex items-center gap-1">
+                                  {match.stats.home.last5.map((r, i) => (
+                                    <FormBadge key={`h-${i}`} result={r} />
+                                  ))}
+                                </div>
+                              )}
                             </div>
                             <div className="flex items-center justify-between gap-2">
                               <span className="truncate text-sm font-medium text-[#C5CCD8]">
                                 {match.awayTeam}
                               </span>
-                              <div className="flex items-center gap-1">
-                                {match.stats.away.last5.map((r, i) => (
-                                  <FormBadge key={`a-${i}`} result={r} />
-                                ))}
-                              </div>
+                              {match.stats.away.last5.length > 0 && (
+                                <div className="flex items-center gap-1">
+                                  {match.stats.away.last5.map((r, i) => (
+                                    <FormBadge key={`a-${i}`} result={r} />
+                                  ))}
+                                </div>
+                              )}
                             </div>
                           </div>
 
-                          {/* Best Market Highlight (if on Betano) */}
-                          {match.availableOnBetano && best && (
+                          {/* Best Market Highlight (for Betano OR Reference Market Odds) */}
+                          {match.hasOdds && best && (
                             <div className="mt-3 flex items-center justify-between gap-2 rounded-xl bg-[#0D1117] px-3 py-2 ring-1 ring-[#1B222D]">
                               <div className="min-w-0">
                                 <div className="flex items-center gap-1.5">
                                   <span className="text-[10px] font-medium text-[#7F8A9C]">
                                     Mejor probabilidad
                                   </span>
-                                  {best.isValueBet && (
+                                  {best.isValueBet ? (
                                     <span className="rounded bg-emerald-500/18 px-1.5 py-0.2 font-num text-[9px] font-bold text-emerald-300">
                                       EV+ {formatPercent(best.expectedValue, true, true)}
                                     </span>
-                                  )}
+                                  ) : best.selectionTag === "high_prob" ? (
+                                    <span className="rounded bg-sky-500/18 px-1.5 py-0.2 text-[9px] font-semibold text-sky-300">
+                                      Alta Prob.
+                                    </span>
+                                  ) : null}
                                 </div>
                                 <p className="truncate text-xs font-semibold text-[#F3F5F7]">
                                   {best.label}
@@ -385,7 +472,7 @@ export default function MatchesPage() {
                           )}
 
                           {/* Expand / Collapse Markets Button */}
-                          {match.availableOnBetano && (
+                          {match.hasOdds && (
                             <button
                               type="button"
                               onClick={() => toggleExpand(match.id)}
@@ -394,7 +481,7 @@ export default function MatchesPage() {
                               <span>
                                 {isExpanded
                                   ? "Ocultar cuotas y análisis"
-                                  : `Ver ${match.selections.length} cuotas de Betano ordenadas por probabilidad`}
+                                  : `Ver ${match.selections.length} cuotas (${match.bookmakerLabel})`}
                               </span>
                               {isExpanded ? (
                                 <ChevronUp className="h-4 w-4" />
@@ -406,38 +493,44 @@ export default function MatchesPage() {
                         </div>
 
                         {/* Expanded Markets & Statistical Context */}
-                        {match.availableOnBetano && isExpanded && (
+                        {match.hasOdds && isExpanded && (
                           <div className="border-t border-[#1C222D] bg-[#0C1016] p-3.5 space-y-3">
-                            {/* Quick Stat Row */}
-                            <div className="grid grid-cols-3 gap-2 rounded-xl bg-[#11151B] p-2.5 text-center font-num text-[11px] ring-1 ring-[#1D2430]">
-                              <div>
-                                <span className="block text-[10px] text-[#7B8698]">
-                                  Prom. Local
-                                </span>
-                                <span className="font-semibold text-[#F3F5F7]">
-                                  {match.stats.home.avgScored.toFixed(1)} /{" "}
-                                  {match.stats.home.avgConceded.toFixed(1)}
-                                </span>
+                            {/* Quick Stat Row or No-Vig Notice */}
+                            {match.statsSource === "no_vig_market" ? (
+                              <div className="rounded-xl bg-[#11151B] px-3 py-2 text-[11px] text-[#8E98A8] ring-1 ring-[#1D2430]">
+                                Probabilidades calculadas con modelo <strong className="text-[#D4DCE7]">no-vig</strong> a partir de {match.bookmakerLabel}.
                               </div>
-                              <div>
-                                <span className="block text-[10px] text-[#7B8698]">H2H</span>
-                                <span className="font-semibold text-[#F3F5F7]">
-                                  {match.stats.h2h.homeWins}-{match.stats.h2h.draws}-
-                                  {match.stats.h2h.awayWins}
-                                </span>
+                            ) : (
+                              <div className="grid grid-cols-3 gap-2 rounded-xl bg-[#11151B] p-2.5 text-center font-num text-[11px] ring-1 ring-[#1D2430]">
+                                <div>
+                                  <span className="block text-[10px] text-[#7B8698]">
+                                    Prom. Local
+                                  </span>
+                                  <span className="font-semibold text-[#F3F5F7]">
+                                    {match.stats.home.avgScored.toFixed(1)} /{" "}
+                                    {match.stats.home.avgConceded.toFixed(1)}
+                                  </span>
+                                </div>
+                                <div>
+                                  <span className="block text-[10px] text-[#7B8698]">H2H</span>
+                                  <span className="font-semibold text-[#F3F5F7]">
+                                    {match.stats.h2h.homeWins}-{match.stats.h2h.draws}-
+                                    {match.stats.h2h.awayWins}
+                                  </span>
+                                </div>
+                                <div>
+                                  <span className="block text-[10px] text-[#7B8698]">
+                                    Prom. Visita
+                                  </span>
+                                  <span className="font-semibold text-[#F3F5F7]">
+                                    {match.stats.away.avgScored.toFixed(1)} /{" "}
+                                    {match.stats.away.avgConceded.toFixed(1)}
+                                  </span>
+                                </div>
                               </div>
-                              <div>
-                                <span className="block text-[10px] text-[#7B8698]">
-                                  Prom. Visita
-                                </span>
-                                <span className="font-semibold text-[#F3F5F7]">
-                                  {match.stats.away.avgScored.toFixed(1)} /{" "}
-                                  {match.stats.away.avgConceded.toFixed(1)}
-                                </span>
-                              </div>
-                            </div>
+                            )}
 
-                            {/* All Betano Markets sorted by Probability */}
+                            {/* All Markets sorted by Probability */}
                             <div className="space-y-2">
                               {match.selections.map((sel) => {
                                 const inSlip = slipSelections.some(
@@ -451,15 +544,19 @@ export default function MatchesPage() {
                                   >
                                     <div className="flex items-center justify-between gap-2">
                                       <div className="min-w-0">
-                                        <div className="flex items-center gap-1.5">
+                                        <div className="flex flex-wrap items-center gap-1.5">
                                           <span className="text-[10px] text-[#798497]">
                                             {getMarketTypeLabel(sel.marketType)}
                                           </span>
-                                          {sel.isValueBet && (
+                                          {sel.isValueBet ? (
                                             <span className="rounded bg-emerald-500/18 px-1.5 py-0.5 font-num text-[9px] font-bold text-emerald-300">
                                               VALUE EV {formatPercent(sel.expectedValue, true, true)}
                                             </span>
-                                          )}
+                                          ) : sel.selectionTag === "high_prob" ? (
+                                            <span className="rounded bg-sky-500/18 px-1.5 py-0.5 text-[9px] font-semibold text-sky-300">
+                                              ALTA PROB.
+                                            </span>
+                                          ) : null}
                                         </div>
                                         <p className="mt-0.5 text-xs font-semibold text-[#F3F5F7]">
                                           {sel.label}
@@ -501,7 +598,7 @@ export default function MatchesPage() {
                                         </strong>
                                       </span>
                                       <span className="text-[#7E899B]">
-                                        Betano: {formatPercent(sel.impliedProb, true)}
+                                        Impl.: {formatPercent(sel.impliedProb, true)}
                                       </span>
                                       <span
                                         className={

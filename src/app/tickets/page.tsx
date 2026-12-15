@@ -17,7 +17,12 @@ import {
   calculateParlayMetrics,
   generateDailyTickets,
 } from "@/lib/engine/ticketBuilder";
-import { formatMoney, formatOdds, formatPercent } from "@/lib/formatters";
+import {
+  formatLocalTime,
+  formatMoney,
+  formatOdds,
+  formatPercent,
+} from "@/lib/formatters";
 import type { EvaluatedSelection, GeneratedTicket } from "@/types/betting";
 
 export default function TicketsPage() {
@@ -29,6 +34,7 @@ export default function TicketsPage() {
     dailyStatus,
     marketData,
     slipSelections,
+    toggleIncludeReferenceOdds,
     recordTicketBet,
     recordCustomBet,
     toggleSlipSelection,
@@ -45,18 +51,27 @@ export default function TicketsPage() {
         marketData.matches,
         activeBalance,
         settings.riskProfile,
-        dailyStatus.stakedToday
+        dailyStatus.stakedToday,
+        { includeReferenceOdds: settings.includeReferenceOdds }
       ),
-    [marketData.matches, activeBalance, settings.riskProfile, dailyStatus.stakedToday]
+    [
+      marketData.matches,
+      activeBalance,
+      settings.riskProfile,
+      dailyStatus.stakedToday,
+      settings.includeReferenceOdds,
+    ]
   );
 
-  const allAvailableSelections = useMemo(
+  const allEligibleSelections = useMemo(
     () =>
       marketData.matches
-        .filter((m) => m.availableOnBetano)
+        .filter((m) =>
+          settings.includeReferenceOdds ? m.hasOdds : m.oddsSource === "betano"
+        )
         .flatMap((m) => m.selections)
-        .sort((a, b) => b.expectedValue - a.expectedValue),
-    [marketData.matches]
+        .sort((a, b) => b.estimatedProb - a.estimatedProb || b.expectedValue - a.expectedValue),
+    [marketData.matches, settings.includeReferenceOdds]
   );
 
   const effectiveCustomStake = useMemo(() => {
@@ -107,8 +122,19 @@ export default function TicketsPage() {
     );
   };
 
+  const renderOddsSourcePill = (sel: EvaluatedSelection) =>
+    sel.oddsSource === "betano" ? (
+      <span className="shrink-0 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[9px] font-semibold text-emerald-300">
+        Betano
+      </span>
+    ) : (
+      <span className="shrink-0 rounded bg-sky-500/15 px-1.5 py-0.5 text-[9px] font-semibold text-sky-300">
+        Ref. Mercado
+      </span>
+    );
+
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
       {/* Header */}
       <section className="flex items-end justify-between">
         <div>
@@ -124,6 +150,41 @@ export default function TicketsPage() {
           <span className="font-num text-sm font-semibold text-emerald-400">
             {hydrated ? formatMoney(budget.remainingDailyCap, settings.currency) : "—"}
           </span>
+        </div>
+      </section>
+
+      {/* Odds Source Toggle: Solo Betano directo vs Incluir cuotas de referencia */}
+      <section className="surface-card rounded-2xl p-3 space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[11px] font-medium text-[#9BA4B2]">
+            Fuente de cuotas ({generation.betanoMatchCount} Betano · {generation.referenceMatchCount} Ref.)
+          </span>
+        </div>
+        <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-[#0B0F15] p-1 ring-1 ring-[#1C232E]">
+          <button
+            type="button"
+            id="odds-mode-include-ref"
+            onClick={() => toggleIncludeReferenceOdds(true)}
+            className={`rounded-lg px-2.5 py-1.5 text-[11px] font-semibold transition-colors ${
+              settings.includeReferenceOdds
+                ? "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40"
+                : "text-[#838D9E] hover:text-[#D1D7E0]"
+            }`}
+          >
+            Incluir cuotas de referencia
+          </button>
+          <button
+            type="button"
+            id="odds-mode-betano-only"
+            onClick={() => toggleIncludeReferenceOdds(false)}
+            className={`rounded-lg px-2.5 py-1.5 text-[11px] font-semibold transition-colors ${
+              !settings.includeReferenceOdds
+                ? "bg-amber-500/20 text-amber-300 ring-1 ring-amber-500/40"
+                : "text-[#838D9E] hover:text-[#D1D7E0]"
+            }`}
+          >
+            Solo Betano directo
+          </button>
         </div>
       </section>
 
@@ -164,7 +225,16 @@ export default function TicketsPage() {
         </div>
       )}
 
-      {/* 3 Generated Tickets */}
+      {/* High-Prob Fallback Info Banner */}
+      {!marketData.loading && generation.tickets.length > 0 && generation.usedHighProbFallback && (
+        <div className="rounded-xl border border-sky-500/25 bg-sky-500/10 px-3 py-2 text-[11px] text-sky-200">
+          Mercado muy eficiente en este corte: los tickets se armaron con selecciones de{" "}
+          <strong className="font-semibold text-sky-100">Alta Probabilidad</strong> y menor
+          margen (no-vig).
+        </div>
+      )}
+
+      {/* Generated Tickets */}
       {marketData.loading ? (
         <div className="space-y-3">
           {[1, 2, 3].map((i) => (
@@ -172,13 +242,32 @@ export default function TicketsPage() {
           ))}
         </div>
       ) : generation.tickets.length === 0 ? (
-        <div className="surface-card rounded-2xl p-6 text-center">
+        <div className="surface-card rounded-2xl p-6 text-center space-y-2.5">
           <p className="text-sm font-medium text-[#D1D7E0]">
-            No se pudieron generar tickets
+            No hay partidos elegibles para generar tickets
           </p>
-          <p className="mt-1 text-xs text-[#838D9E]">
-            Verifica que tu saldo sea mayor a 0 y que haya cuotas disponibles en Betano.
-          </p>
+          {!settings.includeReferenceOdds && generation.referenceMatchCount > 0 ? (
+            <>
+              <p className="text-xs text-[#838D9E]">
+                Betano directo no tiene eventos listados ahora mismo, pero hay{" "}
+                <strong className="text-[#E2E7EF]">
+                  {generation.referenceMatchCount} partidos
+                </strong>{" "}
+                con cuota de referencia de mercado.
+              </p>
+              <button
+                type="button"
+                onClick={() => toggleIncludeReferenceOdds(true)}
+                className="inline-flex items-center justify-center rounded-xl bg-emerald-500 px-4 py-2 text-xs font-semibold text-[#06130D]"
+              >
+                Activar cuotas de referencia
+              </button>
+            </>
+          ) : (
+            <p className="text-xs text-[#838D9E]">
+              Verifica que tu saldo sea mayor a 0 o revisa el diagnóstico en la pestaña Partidos.
+            </p>
+          )}
         </div>
       ) : (
         <div className="space-y-4">
@@ -187,10 +276,21 @@ export default function TicketsPage() {
               {/* Ticket Header */}
               <div className="flex items-start justify-between gap-2">
                 <div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
                     {renderTicketBadge(ticket)}
+                    {ticket.tagLabel && (
+                      <span
+                        className={`rounded-md px-1.5 py-0.5 text-[10px] font-semibold ${
+                          ticket.fallbackMode
+                            ? "bg-sky-500/15 text-sky-300"
+                            : "bg-emerald-500/15 text-emerald-300"
+                        }`}
+                      >
+                        {ticket.tagLabel}
+                      </span>
+                    )}
                     <span className="font-num text-[11px] font-medium text-[#8E98A8]">
-                      Confianza {ticket.confidencePct}%
+                      Conf. {ticket.confidencePct}%
                     </span>
                   </div>
                   <h2 className="mt-1.5 text-[15px] font-semibold text-[#F3F5F7]">
@@ -201,7 +301,7 @@ export default function TicketsPage() {
 
                 <div className="shrink-0 rounded-xl bg-[#0D1117] px-2.5 py-1.5 text-right ring-1 ring-[#1D2430]">
                   <span className="block text-[10px] text-[#7D8799]">
-                    {ticket.type === "safe_singles" ? "Cuota prom." : "Cuota Betano"}
+                    {ticket.type === "safe_singles" ? "Cuota prom." : "Cuota total"}
                   </span>
                   <span className="font-num text-base font-bold text-amber-300">
                     {formatOdds(ticket.combinedOdds)}
@@ -219,11 +319,15 @@ export default function TicketsPage() {
                       >
                         <div className="flex items-start justify-between gap-2">
                           <div className="min-w-0">
-                            <p className="truncate text-xs font-semibold text-[#F3F5F7]">
-                              {alloc.selection.label}
-                            </p>
-                            <p className="truncate text-[11px] text-[#838D9E]">
-                              {alloc.selection.matchLabel} · {alloc.selection.league}
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <p className="truncate text-xs font-semibold text-[#F3F5F7]">
+                                {alloc.selection.label}
+                              </p>
+                              {renderOddsSourcePill(alloc.selection)}
+                            </div>
+                            <p className="mt-0.5 truncate text-[11px] text-[#838D9E]">
+                              {alloc.selection.matchLabel} · {alloc.selection.dayLabel}{" "}
+                              {formatLocalTime(alloc.selection.commenceTime, settings.timezone)}
                             </p>
                           </div>
                           <span className="shrink-0 rounded bg-[#171E29] px-1.5 py-0.5 font-num text-xs font-bold text-amber-300">
@@ -250,18 +354,20 @@ export default function TicketsPage() {
                         className="flex items-center justify-between gap-2 rounded-xl bg-[#0D1117] px-3 py-2 ring-1 ring-[#1B222D]"
                       >
                         <div className="min-w-0">
-                          <div className="flex items-center gap-1.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
                             <p className="truncate text-xs font-semibold text-[#F3F5F7]">
                               {sel.label}
                             </p>
+                            {renderOddsSourcePill(sel)}
                             {sel.isValueBet && (
                               <span className="shrink-0 rounded bg-emerald-500/18 px-1 py-0.2 font-num text-[9px] font-bold text-emerald-300">
                                 EV+
                               </span>
                             )}
                           </div>
-                          <p className="truncate text-[11px] text-[#838D9E]">
-                            {sel.matchLabel} · {sel.league}
+                          <p className="mt-0.5 truncate text-[11px] text-[#838D9E]">
+                            {sel.matchLabel} · {sel.dayLabel}{" "}
+                            {formatLocalTime(sel.commenceTime, settings.timezone)}
                           </p>
                         </div>
                         <div className="shrink-0 text-right font-num">
@@ -352,8 +458,8 @@ export default function TicketsPage() {
         </div>
 
         <p className="text-xs text-[#838D9E]">
-          Añade o quita selecciones de Betano (o pulsa &ldquo;Editar&rdquo; en un ticket) para
-          recalcular cuota total, EV y ganancia neta al instante.
+          Añade o quita selecciones (o pulsa &ldquo;Editar&rdquo; en un ticket) para recalcular
+          cuota total, EV y ganancia neta al instante.
         </p>
 
         {/* Active Selections in Calculator */}
@@ -371,7 +477,10 @@ export default function TicketsPage() {
                 className="flex items-center justify-between gap-2 rounded-xl bg-[#0D1117] px-3 py-2 ring-1 ring-[#1D2430]"
               >
                 <div className="min-w-0">
-                  <p className="truncate text-xs font-semibold text-[#F3F5F7]">{sel.label}</p>
+                  <div className="flex items-center gap-1.5">
+                    <p className="truncate text-xs font-semibold text-[#F3F5F7]">{sel.label}</p>
+                    {renderOddsSourcePill(sel)}
+                  </div>
                   <p className="truncate text-[10px] text-[#838D9E]">{sel.matchLabel}</p>
                 </div>
                 <div className="flex shrink-0 items-center gap-2">
@@ -401,14 +510,12 @@ export default function TicketsPage() {
             className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-[#242D3C] bg-[#131922] py-2 text-xs font-medium text-[#D1D7E0] hover:bg-[#1A2230]"
           >
             <Plus className="h-3.5 w-3.5 text-emerald-400" />
-            {showAddPicker
-              ? "Cerrar selector de cuotas Betano"
-              : "Añadir selección de Betano"}
+            {showAddPicker ? "Cerrar selector de cuotas" : "Añadir selección disponible"}
           </button>
 
           {showAddPicker && (
             <div className="mt-2.5 max-h-56 space-y-1.5 overflow-y-auto rounded-xl border border-[#1E2531] bg-[#0B0F15] p-2">
-              {allAvailableSelections.slice(0, 16).map((sel: EvaluatedSelection) => {
+              {allEligibleSelections.slice(0, 20).map((sel: EvaluatedSelection) => {
                 const selected = slipSelections.some(
                   (s) => s.selectionId === sel.selectionId
                 );
@@ -424,9 +531,12 @@ export default function TicketsPage() {
                     }`}
                   >
                     <div className="min-w-0">
-                      <p className="truncate text-xs font-medium text-[#F3F5F7]">
-                        {sel.label}
-                      </p>
+                      <div className="flex items-center gap-1.5">
+                        <p className="truncate text-xs font-medium text-[#F3F5F7]">
+                          {sel.label}
+                        </p>
+                        {renderOddsSourcePill(sel)}
+                      </div>
                       <p className="truncate text-[10px] text-[#7E899B]">
                         {sel.matchLabel} · Prob {formatPercent(sel.estimatedProb, true)}
                       </p>
@@ -467,7 +577,9 @@ export default function TicketsPage() {
                   key={mult}
                   type="button"
                   onClick={() =>
-                    setCustomStakeInput(String(Math.max(1, Math.round(budget.baseUnit * mult * 100) / 100)))
+                    setCustomStakeInput(
+                      String(Math.max(1, Math.round(budget.baseUnit * mult * 100) / 100))
+                    )
                   }
                   className="rounded-lg border border-[#222A37] bg-[#131922] px-2.5 py-2 font-num text-[11px] font-medium text-[#C5CCD8] hover:border-[#323E52]"
                 >

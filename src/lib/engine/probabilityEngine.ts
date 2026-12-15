@@ -1,4 +1,9 @@
-import { normalizeTeamName } from "@/lib/formatters";
+import {
+  DEFAULT_TIMEZONE,
+  getPeruDayLabel,
+  normalizeTeamName,
+  teamsMatchFlexibly,
+} from "@/lib/formatters";
 import type {
   BetanoOddsEntry,
   BetanoOutcome,
@@ -62,10 +67,6 @@ interface FootballModelOutput {
   matrix: number[][];
 }
 
-/**
- * Bivariate independent Poisson model calibrated with recent 5-match form,
- * venue splits (home/away win rates), and H2H goal/win history.
- */
 function runFootballModel(match: MatchItem): FootballModelOutput {
   const { home, away, h2h } = match.stats;
   const homeForm = computeFormScore(home);
@@ -77,24 +78,27 @@ function runFootballModel(match: MatchItem): FootballModelOutput {
   const awayAttack = away.avgScored / leagueAvgGoals;
   const homeDefense = home.avgConceded / leagueAvgGoals;
 
-  // Home advantage + form + venue split modifiers
   const homeFormAdj = 0.88 + homeForm * 0.24 + (home.venueWinRate - 0.5) * 0.16;
   const awayFormAdj = 0.88 + awayForm * 0.24 + (away.venueWinRate - 0.45) * 0.14;
 
-  // H2H subtle nudge
   const h2hSample = Math.max(1, h2h.sampleSize);
   const h2hHomeEdge = (h2h.homeWins - h2h.awayWins) / h2hSample;
 
   const homeLambda = Math.min(
     3.6,
-    Math.max(0.45, leagueAvgGoals * 1.1 * homeAttack * awayDefense * homeFormAdj * (1 + h2hHomeEdge * 0.08))
+    Math.max(
+      0.45,
+      leagueAvgGoals * 1.1 * homeAttack * awayDefense * homeFormAdj * (1 + h2hHomeEdge * 0.08)
+    )
   );
   const awayLambda = Math.min(
     3.2,
-    Math.max(0.38, leagueAvgGoals * 0.94 * awayAttack * homeDefense * awayFormAdj * (1 - h2hHomeEdge * 0.08))
+    Math.max(
+      0.38,
+      leagueAvgGoals * 0.94 * awayAttack * homeDefense * awayFormAdj * (1 - h2hHomeEdge * 0.08)
+    )
   );
 
-  // Build 0..7 goal probability matrix
   const maxGoals = 7;
   const matrix: number[][] = [];
   let pHome = 0;
@@ -114,7 +118,6 @@ function runFootballModel(match: MatchItem): FootballModelOutput {
     matrix.push(row);
   }
 
-  // Normalize residual mass (>7 goals)
   const totalMass = pHome + pDraw + pAway;
   pHome /= totalMass;
   pDraw /= totalMass;
@@ -132,10 +135,6 @@ interface BasketballModelOutput {
   pAway: number;
 }
 
-/**
- * NBA quantitative model based on offensive/defensive scoring averages,
- * home court advantage (+2.5 pts), recent 5-game form, venue win rate, and H2H total pace.
- */
 function runBasketballModel(match: MatchItem): BasketballModelOutput {
   const { home, away, h2h } = match.stats;
   const homeForm = computeFormScore(home);
@@ -151,7 +150,6 @@ function runBasketballModel(match: MatchItem): BasketballModelOutput {
 
   const homeCourtAdvantage = 2.4;
 
-  // Blend total pace slightly with H2H average total
   const rawTotal = rawHomePts + rawAwayPts;
   const blendedTotal = h2h.avgTotal > 150 ? rawTotal * 0.78 + h2h.avgTotal * 0.22 : rawTotal;
   const expectedMargin =
@@ -160,7 +158,6 @@ function runBasketballModel(match: MatchItem): BasketballModelOutput {
   const expectedHomePts = (blendedTotal + expectedMargin) / 2;
   const expectedAwayPts = (blendedTotal - expectedMargin) / 2;
 
-  // NBA margin standard deviation ~11.6 points
   const marginSigma = 11.6;
   const pHome = clampProb(normalCdf(expectedMargin / marginSigma));
   const pAway = 1 - pHome;
@@ -175,12 +172,75 @@ function runBasketballModel(match: MatchItem): BasketballModelOutput {
   };
 }
 
+/**
+ * Computes vig-free (no-vig) probabilities for every outcome grouped by market + line,
+ * using power normalization (Shin-like favorite-longshot calibration) when API-Football
+ * statistics are unavailable (e.g. NBA or leagues directly from The Odds API).
+ */
+function computeNoVigProbMap(
+  outcomes: BetanoOutcome[]
+): Map<string, { prob: number; overroundPct: number }> {
+  const groups = new Map<string, BetanoOutcome[]>();
+
+  for (const o of outcomes) {
+    const lineKey = o.marketType === "h2h" ? "main" : String(o.point ?? "main");
+    const groupKey = `${o.marketType}:${lineKey}`;
+    const list = groups.get(groupKey) ?? [];
+    list.push(o);
+    groups.set(groupKey, list);
+  }
+
+  const result = new Map<string, { prob: number; overroundPct: number }>();
+
+  for (const group of groups.values()) {
+    const rawImplied = group.map((o) => 1 / o.odds);
+    const sumRaw = rawImplied.reduce((a, b) => a + b, 0);
+    const overroundPct = Math.max(0, (sumRaw - 1) * 100);
+
+    if (group.length >= 2 && sumRaw > 0.85) {
+      // Mild power exponent (1.035) reflects empirical favorite-longshot margin skew
+      const powered = rawImplied.map((q) => Math.pow(q, 1.035));
+      const sumPowered = powered.reduce((a, b) => a + b, 0);
+      group.forEach((o, idx) => {
+        result.set(o.selectionId, {
+          prob: clampProb(powered[idx] / sumPowered),
+          overroundPct,
+        });
+      });
+    } else {
+      // Single-sided market fallback: strip standard ~4.5% sportsbook vig
+      group.forEach((o) => {
+        const implied = 1 / o.odds;
+        result.set(o.selectionId, {
+          prob: clampProb(implied / 1.045),
+          overroundPct: 4.5,
+        });
+      });
+    }
+  }
+
+  return result;
+}
+
 function estimateOutcomeProbability(
   match: MatchItem,
   outcome: BetanoOutcome,
   footballModel: FootballModelOutput | null,
-  basketballModel: BasketballModelOutput | null
-): { prob: number; reasoning: string } {
+  basketballModel: BasketballModelOutput | null,
+  noVigMap: Map<string, { prob: number; overroundPct: number }>
+): { prob: number; reasoning: string; isNoVigOnly: boolean } {
+  const noVig = noVigMap.get(outcome.selectionId);
+
+  // Use no-vig market probability when match came from The Odds API without API-Football stats
+  if (match.statsSource === "no_vig_market" && noVig) {
+    const sourceText = outcome.bookmakerLabel || "Consenso Mercado";
+    return {
+      prob: noVig.prob,
+      reasoning: `Probabilidad sin margen (no-vig) · Overround ${noVig.overroundPct.toFixed(1)}% · ${sourceText}`,
+      isNoVigOnly: true,
+    };
+  }
+
   const { home, away, h2h } = match.stats;
 
   if (match.sport === "football" && footballModel) {
@@ -192,17 +252,20 @@ function estimateOutcomeProbability(
         return {
           prob: clampProb(pHome),
           reasoning: `xG proyectado ${homeLambda.toFixed(2)} vs ${awayLambda.toFixed(2)} · Local ${Math.round(home.venueWinRate * 100)}% victorias · H2H ${h2h.homeWins}-${h2h.draws}-${h2h.awayWins}`,
+          isNoVigOnly: false,
         };
       }
       if (outcome.side === "away") {
         return {
           prob: clampProb(pAway),
           reasoning: `Visitante promedia ${away.avgScored.toFixed(1)} goles y racha ${away.last5.join("")} · xG ${awayLambda.toFixed(2)}`,
+          isNoVigOnly: false,
         };
       }
       return {
         prob: clampProb(pDraw),
         reasoning: `Balance parejo (xG ${homeLambda.toFixed(2)}-${awayLambda.toFixed(2)}) con ${h2h.draws} empates previos`,
+        isNoVigOnly: false,
       };
     }
 
@@ -216,7 +279,6 @@ function estimateOutcomeProbability(
           if (totalGoals > line) pOver += matrix[h][a];
           else if (totalGoals < line) pUnder += matrix[h][a];
           else {
-            // Half push credit for integer lines
             pOver += matrix[h][a] * 0.5;
             pUnder += matrix[h][a] * 0.5;
           }
@@ -226,6 +288,7 @@ function estimateOutcomeProbability(
       return {
         prob,
         reasoning: `Goles esperados combinados: ${totalLambda.toFixed(2)} (H2H prom. ${h2h.avgTotal.toFixed(1)}) frente a línea ${line}`,
+        isNoVigOnly: false,
       };
     }
 
@@ -242,6 +305,7 @@ function estimateOutcomeProbability(
       return {
         prob: clampProb(pCover),
         reasoning: `Diferencia esperada ${(homeLambda - awayLambda).toFixed(2)} goles · Hándicap ${point > 0 ? `+${point}` : point}`,
+        isNoVigOnly: false,
       };
     }
   }
@@ -256,11 +320,13 @@ function estimateOutcomeProbability(
         return {
           prob: clampProb(pHome),
           reasoning: `Margen proyectado ${expectedMargin >= 0 ? "+" : ""}${expectedMargin.toFixed(1)} pts · Local ${Math.round(home.venueWinRate * 100)}% en casa`,
+          isNoVigOnly: false,
         };
       }
       return {
         prob: clampProb(pAway),
         reasoning: `Visitante promedia ${away.avgScored.toFixed(1)} pts/pj (racha ${away.last5.join("")}) · Margen ${(-expectedMargin).toFixed(1)} pts`,
+        isNoVigOnly: false,
       };
     }
 
@@ -271,44 +337,60 @@ function estimateOutcomeProbability(
       return {
         prob,
         reasoning: `Ritmo proyectado ${expectedTotal.toFixed(1)} pts totales (H2H prom. ${h2h.avgTotal.toFixed(1)}) vs línea ${line}`,
+        isNoVigOnly: false,
       };
     }
 
     if (outcome.marketType === "spreads") {
       const point = outcome.point ?? -3.5;
-      // If home has spread -4.5, home needs (home - away) + (-4.5) > 0 => margin > 4.5
-      // If away has spread +4.5, away needs (away - home) + 4.5 > 0 => -margin + 4.5 > 0
       const adjustedMean =
         outcome.side === "home" ? expectedMargin + point : -expectedMargin + point;
       const prob = clampProb(normalCdf(adjustedMean / marginSigma));
       return {
         prob,
         reasoning: `Margen proyectado ${expectedMargin >= 0 ? "+" : ""}${expectedMargin.toFixed(1)} pts frente al spread ${point > 0 ? `+${point}` : point}`,
+        isNoVigOnly: false,
       };
     }
   }
 
-  // Fallback generic calibration
-  const implied = 1 / outcome.odds;
+  if (noVig) {
+    return {
+      prob: noVig.prob,
+      reasoning: `Probabilidad sin margen (no-vig) · Overround ${noVig.overroundPct.toFixed(1)}%`,
+      isNoVigOnly: true,
+    };
+  }
+
   return {
-    prob: clampProb(implied),
+    prob: clampProb(1 / outcome.odds),
     reasoning: "Estimación calibrada con línea de mercado",
+    isNoVigOnly: true,
   };
 }
 
 /**
- * Evaluates a single match against Betano odds, computes estimated probability,
- * implied probability (1 / odds), Value Bet (EV+) flag, and confidence score.
- * Sorts selections by highest estimated probability first.
+ * Evaluates a single match against its odds entry (Betano direct or Market Reference consensus),
+ * computing estimated probability, implied probability (1/odds), EV+, and selection tags.
  */
 export function evaluateMatchMarkets(
   match: MatchItem,
-  oddsEntry?: BetanoOddsEntry
+  oddsEntry?: BetanoOddsEntry,
+  todayKeyLima?: string,
+  timeZone: string = DEFAULT_TIMEZONE
 ): MatchWithAnalysis {
-  if (!oddsEntry || !oddsEntry.availableOnBetano || oddsEntry.outcomes.length === 0) {
+  const dayLabel =
+    match.dayLabel ??
+    (todayKeyLima ? getPeruDayLabel(match.commenceTime, todayKeyLima, timeZone) : "Hoy");
+
+  if (!oddsEntry || oddsEntry.outcomes.length === 0) {
     return {
       ...match,
+      dayLabel,
       availableOnBetano: false,
+      oddsSource: "none",
+      bookmakerLabel: "Sin cuotas",
+      hasOdds: false,
       oddsLastUpdated: oddsEntry?.lastUpdated ?? null,
       selections: [],
       bestSelection: null,
@@ -316,64 +398,92 @@ export function evaluateMatchMarkets(
     };
   }
 
-  const footballModel = match.sport === "football" ? runFootballModel(match) : null;
-  const basketballModel = match.sport === "basketball" ? runBasketballModel(match) : null;
+  const effectiveOddsSource: "betano" | "reference" =
+    oddsEntry.oddsSource === "betano" || oddsEntry.availableOnBetano ? "betano" : "reference";
+  const effectiveBookLabel =
+    oddsEntry.bookmakerLabel || (effectiveOddsSource === "betano" ? "Betano" : "Ref. Mercado");
+
+  const useStatsModels = match.statsSource !== "no_vig_market";
+  const footballModel = useStatsModels && match.sport === "football" ? runFootballModel(match) : null;
+  const basketballModel =
+    useStatsModels && match.sport === "basketball" ? runBasketballModel(match) : null;
+  const noVigMap = computeNoVigProbMap(oddsEntry.outcomes);
 
   const matchLabel = `${match.homeTeam} vs ${match.awayTeam}`;
 
   const evaluated: EvaluatedSelection[] = oddsEntry.outcomes.map((outcome) => {
-    const { prob: rawProb, reasoning } = estimateOutcomeProbability(
+    const { prob: rawProb, reasoning, isNoVigOnly } = estimateOutcomeProbability(
       match,
       outcome,
       footballModel,
-      basketballModel
+      basketballModel,
+      noVigMap
     );
 
     const impliedProb = 1 / outcome.odds;
-    // Slight Bayesian shrinkage toward market (18%) to avoid overconfident tail noise
-    const estimatedProb = clampProb(rawProb * 0.82 + impliedProb * 0.18);
+    // For statistical models apply 18% Bayesian market shrinkage; for pure no-vig use exact no-vig probability
+    const estimatedProb = isNoVigOnly
+      ? clampProb(rawProb)
+      : clampProb(rawProb * 0.82 + impliedProb * 0.18);
+
     const edge = estimatedProb - impliedProb;
     const expectedValue = estimatedProb * outcome.odds - 1;
-    const isValueBet = edge >= 0.02 && expectedValue >= 0.03;
+    const isValueBet = edge >= 0.015 && expectedValue >= 0.02;
 
-    // Confidence score (0..96) combining probability strength and value edge
+    const selectionTag: "value_ev" | "high_prob" | "standard" = isValueBet
+      ? "value_ev"
+      : estimatedProb >= 0.56
+        ? "high_prob"
+        : "standard";
+
     const confidenceScore = Math.round(
-      Math.min(96, Math.max(28, estimatedProb * 86 + Math.max(0, edge) * 95))
+      Math.min(96, Math.max(30, estimatedProb * 88 + Math.max(0, edge) * 90))
     );
 
     return {
       ...outcome,
+      matchId: match.id,
+      selectionId: outcome.selectionId.startsWith(match.id)
+        ? outcome.selectionId
+        : `${match.id}:${outcome.marketType}:${outcome.side}:${outcome.point ?? "main"}`,
+      oddsSource: effectiveOddsSource,
+      bookmakerLabel: outcome.bookmakerLabel || effectiveBookLabel,
       matchLabel,
       homeTeam: match.homeTeam,
       awayTeam: match.awayTeam,
       sport: match.sport,
       league: match.league,
       commenceTime: match.commenceTime,
+      dayLabel,
       estimatedProb,
       impliedProb,
       edge,
       expectedValue,
       isValueBet,
+      selectionTag,
       confidenceScore,
       reasoning,
     };
   });
 
-  // Sort markets by highest estimated probability (Requirement 2.4)
+  // Sort selections by highest estimated probability first
   evaluated.sort((a, b) => b.estimatedProb - a.estimatedProb || b.expectedValue - a.expectedValue);
 
   const valueBetCount = evaluated.filter((s) => s.isValueBet).length;
-  // Best pick prioritizes EV+ with strong probability, otherwise highest probability pick
   const bestSelection =
     [...evaluated].sort((a, b) => {
-      const scoreA = a.estimatedProb * 0.65 + Math.max(0, a.expectedValue) * 1.4;
-      const scoreB = b.estimatedProb * 0.65 + Math.max(0, b.expectedValue) * 1.4;
+      const scoreA = a.estimatedProb * 0.7 + Math.max(-0.08, a.expectedValue) * 1.25;
+      const scoreB = b.estimatedProb * 0.7 + Math.max(-0.08, b.expectedValue) * 1.25;
       return scoreB - scoreA;
     })[0] ?? null;
 
   return {
     ...match,
-    availableOnBetano: true,
+    dayLabel,
+    availableOnBetano: effectiveOddsSource === "betano",
+    oddsSource: effectiveOddsSource,
+    bookmakerLabel: effectiveBookLabel,
+    hasOdds: evaluated.length > 0,
     oddsLastUpdated: oddsEntry.lastUpdated,
     selections: evaluated,
     bestSelection,
@@ -381,22 +491,185 @@ export function evaluateMatchMarkets(
   };
 }
 
-export function analyzeMatchesWithOdds(
-  matches: MatchItem[],
-  oddsByMatch: Record<string, BetanoOddsEntry>
-): MatchWithAnalysis[] {
-  return matches.map((match) => {
-    const normKey = `${normalizeTeamName(match.homeTeam)}__${normalizeTeamName(match.awayTeam)}`;
-    const oddsEntry = oddsByMatch[match.id] ?? oddsByMatch[normKey];
-    return evaluateMatchMarkets(match, oddsEntry);
-  });
+function buildSynthesizedMatchFromOdds(
+  entry: BetanoOddsEntry,
+  todayKeyLima?: string,
+  timeZone: string = DEFAULT_TIMEZONE
+): MatchItem {
+  const sport: SportType = entry.sport ?? "football";
+  const commenceTime = entry.commenceTime ?? new Date().toISOString();
+  const dayLabel = todayKeyLima
+    ? getPeruDayLabel(commenceTime, todayKeyLima, timeZone)
+    : "Hoy";
+
+  return {
+    id: entry.matchId,
+    externalId: entry.matchId,
+    sport,
+    league: entry.league ?? (sport === "basketball" ? "NBA" : "Fútbol Internacional"),
+    leagueCountry: entry.leagueCountry ?? (sport === "basketball" ? "EE. UU." : "Internacional"),
+    homeTeam: entry.homeTeam,
+    awayTeam: entry.awayTeam,
+    commenceTime,
+    status:
+      new Date(commenceTime).getTime() <= Date.now() ? "live" : "scheduled",
+    statsSource: "no_vig_market",
+    dayLabel,
+    stats: {
+      home: {
+        last5: [],
+        venueWinRate: 0.5,
+        avgScored: sport === "basketball" ? 112 : 1.4,
+        avgConceded: sport === "basketball" ? 112 : 1.3,
+        powerIndex: 75,
+      },
+      away: {
+        last5: [],
+        venueWinRate: 0.5,
+        avgScored: sport === "basketball" ? 112 : 1.25,
+        avgConceded: sport === "basketball" ? 112 : 1.35,
+        powerIndex: 75,
+      },
+      h2h: {
+        homeWins: 0,
+        draws: 0,
+        awayWins: 0,
+        avgTotal: sport === "basketball" ? 224 : 2.5,
+        sampleSize: 0,
+      },
+    },
+  };
 }
 
-export function getAllValueBets(analyzedMatches: MatchWithAnalysis[]): EvaluatedSelection[] {
+/**
+ * Cross-matches fixtures from API-Football with odds from The Odds API using flexible
+ * team name matching (accents, FC/CF/SC affixes, aliases, partial tokens).
+ * Any live event from The Odds API without a corresponding API-Football fixture
+ * (e.g., NBA or uncovered leagues) is synthesized with no-vig probability calculation
+ * so the daily slate is never empty.
+ */
+export function analyzeMatchesWithOdds(
+  matches: MatchItem[],
+  oddsByMatch: Record<string, BetanoOddsEntry>,
+  oddsEntries?: BetanoOddsEntry[],
+  todayKeyLima?: string,
+  timeZone: string = DEFAULT_TIMEZONE
+): MatchWithAnalysis[] {
+  // Build unique list of available odds entries
+  const uniqueEntriesMap = new Map<string, BetanoOddsEntry>();
+  const sourceList = oddsEntries && oddsEntries.length > 0 ? oddsEntries : Object.values(oddsByMatch);
+  for (const entry of sourceList) {
+    if (!entry || !entry.matchId) continue;
+    uniqueEntriesMap.set(entry.matchId, entry);
+  }
+  const allOddsEntries = Array.from(uniqueEntriesMap.values());
+  const matchedOddsIds = new Set<string>();
+
+  const analyzedFromMatches: MatchWithAnalysis[] = matches.map((match) => {
+    const normKey = `${normalizeTeamName(match.homeTeam)}__${normalizeTeamName(match.awayTeam)}`;
+    let oddsEntry: BetanoOddsEntry | undefined =
+      oddsByMatch[match.id] ?? oddsByMatch[normKey];
+
+    // Flexible fuzzy matching across all live odds entries when exact ID/key misses
+    if (!oddsEntry) {
+      oddsEntry = allOddsEntries.find((candidate) => {
+        if (matchedOddsIds.has(candidate.matchId)) return false;
+        if (candidate.sport && candidate.sport !== match.sport) return false;
+        return (
+          teamsMatchFlexibly(match.homeTeam, candidate.homeTeam) &&
+          teamsMatchFlexibly(match.awayTeam, candidate.awayTeam)
+        );
+      });
+    }
+
+    if (oddsEntry) {
+      matchedOddsIds.add(oddsEntry.matchId);
+    }
+
+    return evaluateMatchMarkets(match, oddsEntry, todayKeyLima, timeZone);
+  });
+
+  // Synthesize any unmatched live odds events (NBA, leagues outside API-Football) using no-vig model
+  const synthesizedFromOdds: MatchWithAnalysis[] = [];
+  for (const entry of allOddsEntries) {
+    if (matchedOddsIds.has(entry.matchId)) continue;
+    if (!entry.outcomes || entry.outcomes.length === 0) continue;
+
+    // Avoid duplicating a team pair already present in matches
+    const alreadyExists = matches.some(
+      (m) =>
+        teamsMatchFlexibly(m.homeTeam, entry.homeTeam) &&
+        teamsMatchFlexibly(m.awayTeam, entry.awayTeam)
+    );
+    if (alreadyExists) continue;
+
+    const syntheticMatch = buildSynthesizedMatchFromOdds(entry, todayKeyLima, timeZone);
+    synthesizedFromOdds.push(
+      evaluateMatchMarkets(syntheticMatch, entry, todayKeyLima, timeZone)
+    );
+  }
+
+  const combined = [...analyzedFromMatches, ...synthesizedFromOdds];
+
+  // Order: matches with odds first (Betano -> Reference -> None), then earliest kickoff
+  combined.sort((a, b) => {
+    const rank = (m: MatchWithAnalysis) =>
+      m.oddsSource === "betano" ? 0 : m.oddsSource === "reference" ? 1 : 2;
+    const diffRank = rank(a) - rank(b);
+    if (diffRank !== 0) return diffRank;
+    return new Date(a.commenceTime).getTime() - new Date(b.commenceTime).getTime();
+  });
+
+  return combined;
+}
+
+export function getAllValueBets(
+  analyzedMatches: MatchWithAnalysis[],
+  includeReferenceOdds = true
+): EvaluatedSelection[] {
   return analyzedMatches
+    .filter((m) => (includeReferenceOdds ? m.hasOdds : m.oddsSource === "betano"))
     .flatMap((m) => m.selections)
     .filter((s) => s.isValueBet)
     .sort((a, b) => b.expectedValue - a.expectedValue);
+}
+
+/**
+ * Returns top opportunities: strict EV+ Value Bets first, and falls back to
+ * highest-probability / lowest-margin selections if no strict EV+ picks exist.
+ */
+export function getTopOpportunities(
+  analyzedMatches: MatchWithAnalysis[],
+  includeReferenceOdds = true,
+  limit = 3
+): { selections: EvaluatedSelection[]; isFallbackHighProb: boolean } {
+  const evPicks = getAllValueBets(analyzedMatches, includeReferenceOdds);
+  if (evPicks.length > 0) {
+    return { selections: evPicks.slice(0, limit), isFallbackHighProb: false };
+  }
+
+  const allPicks = analyzedMatches
+    .filter((m) => (includeReferenceOdds ? m.hasOdds : m.oddsSource === "betano"))
+    .flatMap((m) => m.selections)
+    .filter((s) => s.odds >= 1.18 && s.odds <= 2.4)
+    .sort(
+      (a, b) =>
+        b.estimatedProb * 0.75 +
+        b.expectedValue * 0.8 -
+        (a.estimatedProb * 0.75 + a.expectedValue * 0.8)
+    );
+
+  // Deduplicate to 1 top pick per match
+  const unique: EvaluatedSelection[] = [];
+  const usedMatches = new Set<string>();
+  for (const pick of allPicks) {
+    if (unique.length >= limit) break;
+    if (usedMatches.has(pick.matchId)) continue;
+    unique.push(pick);
+    usedMatches.add(pick.matchId);
+  }
+
+  return { selections: unique, isFallbackHighProb: true };
 }
 
 export function getSportLabel(sport: SportType): string {

@@ -17,6 +17,7 @@ import {
 } from "@/lib/engine/ticketBuilder";
 import { DEFAULT_TIMEZONE, getDateKeyInTimezone } from "@/lib/formatters";
 import type {
+  ApiDiagnostics,
   BankrollSettings,
   BetStatus,
   Currency,
@@ -44,6 +45,7 @@ const DEFAULT_SETTINGS: BankrollSettings = {
   initialPaperBalance: 1000,
   riskProfile: "moderado",
   isSimulationMode: true,
+  includeReferenceOdds: true,
   stopLossPct: RISK_CONFIGS.moderado.defaultStopLossPct,
   stopWinPct: RISK_CONFIGS.moderado.defaultStopWinPct,
   timezone: DEFAULT_TIMEZONE,
@@ -66,6 +68,17 @@ interface DailyStatusSummary {
   stopWinTarget: number;
 }
 
+export interface MarketDiagnosticsSummary {
+  betanoCount: number;
+  referenceCount: number;
+  withoutOddsCount: number;
+  todayCount: number;
+  tomorrowCount: number;
+  windowExtended24h: boolean;
+  matchesApi?: ApiDiagnostics;
+  oddsApi?: ApiDiagnostics;
+}
+
 interface MarketDataState {
   matches: MatchWithAnalysis[];
   loading: boolean;
@@ -74,6 +87,7 @@ interface MarketDataState {
   dateKey: string;
   updatedAt: string | null;
   notice: string | null;
+  diagnostics: MarketDiagnosticsSummary;
 }
 
 interface BetStoreContextValue {
@@ -93,6 +107,7 @@ interface BetStoreContextValue {
   updateRiskProfile: (profile: RiskProfile) => void;
   updateStopLimits: (stopLossPct: number, stopWinPct: number) => void;
   toggleSimulationMode: (enabled?: boolean) => void;
+  toggleIncludeReferenceOdds: (enabled?: boolean) => void;
   resetPaperAccount: (newBalance?: number) => void;
   completeOnboarding: (balance: number, currency: Currency, profile: RiskProfile) => void;
   recordTicketBet: (ticket: GeneratedTicket) => void;
@@ -122,6 +137,12 @@ function loadPersistedState(): PersistedState {
       settings: {
         ...DEFAULT_SETTINGS,
         ...(parsed.settings ?? {}),
+        // Ensure existing users migrating from v1 get Peru timezone & includeReferenceOdds=true by default
+        timezone: parsed.settings?.timezone || DEFAULT_TIMEZONE,
+        includeReferenceOdds:
+          typeof parsed.settings?.includeReferenceOdds === "boolean"
+            ? parsed.settings.includeReferenceOdds
+            : true,
       },
       history: Array.isArray(parsed.history) ? parsed.history : [],
     };
@@ -129,6 +150,15 @@ function loadPersistedState(): PersistedState {
     return DEFAULT_PERSISTED;
   }
 }
+
+const EMPTY_DIAGNOSTICS: MarketDiagnosticsSummary = {
+  betanoCount: 0,
+  referenceCount: 0,
+  withoutOddsCount: 0,
+  todayCount: 0,
+  tomorrowCount: 0,
+  windowExtended24h: false,
+};
 
 export function BetStoreProvider({ children }: { children: React.ReactNode }) {
   const [hydrated, setHydrated] = useState(false);
@@ -145,6 +175,7 @@ export function BetStoreProvider({ children }: { children: React.ReactNode }) {
     dateKey: "",
     updatedAt: null,
     notice: null,
+    diagnostics: EMPTY_DIAGNOSTICS,
   });
 
   const showToast = useCallback((msg: string) => {
@@ -198,17 +229,44 @@ export function BetStoreProvider({ children }: { children: React.ReactNode }) {
       const matchesJson = (await matchesRes.json()) as MatchesApiResponse;
       const oddsJson = (await oddsRes.json()) as OddsApiResponse;
 
-      const analyzed = analyzeMatchesWithOdds(matchesJson.matches, oddsJson.oddsByMatch);
-      const isLive = matchesJson.source === "live" && oddsJson.source === "live";
+      const effectiveDateKey = matchesJson.date || oddsJson.date;
+      const analyzed = analyzeMatchesWithOdds(
+        matchesJson.matches,
+        oddsJson.oddsByMatch,
+        oddsJson.oddsEntries,
+        effectiveDateKey,
+        tz
+      );
+
+      const isLive = matchesJson.source === "live" || oddsJson.source === "live";
+      const betanoCount = analyzed.filter((m) => m.oddsSource === "betano").length;
+      const referenceCount = analyzed.filter((m) => m.oddsSource === "reference").length;
+      const withoutOddsCount = analyzed.filter((m) => !m.hasOdds).length;
+      const todayCount = analyzed.filter((m) => m.dayLabel === "Hoy").length;
+      const tomorrowCount = analyzed.filter((m) => m.dayLabel === "Mañana").length;
 
       setMarketData({
         matches: analyzed,
         loading: false,
         error: null,
         source: isLive ? "live" : "mock",
-        dateKey: matchesJson.date,
+        dateKey: effectiveDateKey,
         updatedAt: oddsJson.updatedAt || matchesJson.updatedAt,
         notice: matchesJson.notice || oddsJson.notice || null,
+        diagnostics: {
+          betanoCount,
+          referenceCount,
+          withoutOddsCount,
+          todayCount,
+          tomorrowCount,
+          windowExtended24h: Boolean(
+            matchesJson.diagnostics?.windowExtended24h ||
+              oddsJson.diagnostics?.windowExtended24h ||
+              tomorrowCount > 0
+          ),
+          matchesApi: matchesJson.diagnostics,
+          oddsApi: oddsJson.diagnostics,
+        },
       });
     } catch (err) {
       setMarketData((prev) => ({
@@ -257,7 +315,6 @@ export function BetStoreProvider({ children }: { children: React.ReactNode }) {
           .reduce((sum, b) => sum + b.pnl, 0) * 100
       ) / 100;
 
-    // Reference bankroll at start of day = current balance - today's realized PnL + pending exposure
     const startOfDayRef = Math.max(1, activeBalance - realizedPnlToday + pendingExposureToday);
     const stopLossLimit = roundMoney(startOfDayRef * (state.settings.stopLossPct / 100));
     const stopWinTarget = roundMoney(startOfDayRef * (state.settings.stopWinPct / 100));
@@ -361,22 +418,33 @@ export function BetStoreProvider({ children }: { children: React.ReactNode }) {
     [showToast]
   );
 
-  const toggleSimulationMode = useCallback(
-    (enabled?: boolean) => {
-      setState((prev) => {
-        const nextMode =
-          typeof enabled === "boolean" ? enabled : !prev.settings.isSimulationMode;
-        return {
-          ...prev,
-          settings: {
-            ...prev.settings,
-            isSimulationMode: nextMode,
-          },
-        };
-      });
-    },
-    []
-  );
+  const toggleSimulationMode = useCallback((enabled?: boolean) => {
+    setState((prev) => {
+      const nextMode =
+        typeof enabled === "boolean" ? enabled : !prev.settings.isSimulationMode;
+      return {
+        ...prev,
+        settings: {
+          ...prev.settings,
+          isSimulationMode: nextMode,
+        },
+      };
+    });
+  }, []);
+
+  const toggleIncludeReferenceOdds = useCallback((enabled?: boolean) => {
+    setState((prev) => {
+      const next =
+        typeof enabled === "boolean" ? enabled : !prev.settings.includeReferenceOdds;
+      return {
+        ...prev,
+        settings: {
+          ...prev.settings,
+          includeReferenceOdds: next,
+        },
+      };
+    });
+  }, []);
 
   const resetPaperAccount = useCallback(
     (newBalance = 1000) => {
@@ -459,6 +527,7 @@ export function BetStoreProvider({ children }: { children: React.ReactNode }) {
             odds: s.odds,
             estimatedProb: s.estimatedProb,
             isValueBet: s.isValueBet,
+            oddsSource: s.oddsSource,
           })),
           combinedOdds,
           stake: cleanStake,
@@ -484,7 +553,6 @@ export function BetStoreProvider({ children }: { children: React.ReactNode }) {
 
   const recordTicketBet = useCallback(
     (ticket: GeneratedTicket) => {
-      // Ticket A consists of individual simple bets; record each simple bet separately for accurate tracking!
       if (ticket.type === "safe_singles" && ticket.singleAllocations?.length) {
         setState((prev) => {
           const isSim = prev.settings.isSimulationMode;
@@ -518,6 +586,7 @@ export function BetStoreProvider({ children }: { children: React.ReactNode }) {
                 odds: alloc.selection.odds,
                 estimatedProb: alloc.selection.estimatedProb,
                 isValueBet: alloc.selection.isValueBet,
+                oddsSource: alloc.selection.oddsSource,
               },
             ],
             combinedOdds: alloc.selection.odds,
@@ -551,7 +620,6 @@ export function BetStoreProvider({ children }: { children: React.ReactNode }) {
         const target = prev.history.find((b) => b.id === betId);
         if (!target || target.status === newStatus) return prev;
 
-        // Calculate balance delta cleanly whether settling from pending or correcting a settled status
         const returnForStatus = (status: BetStatus): number => {
           if (status === "won") return roundMoney(target.stake * target.combinedOdds);
           if (status === "void") return target.stake;
@@ -613,7 +681,6 @@ export function BetStoreProvider({ children }: { children: React.ReactNode }) {
         const target = prev.history.find((b) => b.id === betId);
         if (!target) return prev;
 
-        // Refund stake if deleting a pending bet
         const refund = target.status === "pending" ? target.stake : 0;
         const nextPaper = target.isSimulation
           ? roundMoney(prev.settings.paperBalance + refund)
@@ -644,7 +711,6 @@ export function BetStoreProvider({ children }: { children: React.ReactNode }) {
           showToast("Selección quitada de la calculadora");
           return prev.filter((s) => s.selectionId !== selection.selectionId);
         }
-        // Replace existing pick from the same match to avoid invalid Betano parlay conflict
         const withoutSameMatch = prev.filter((s) => s.matchId !== selection.matchId);
         showToast("Añadida a la Calculadora de Combinadas");
         return [...withoutSameMatch, selection];
@@ -683,6 +749,7 @@ export function BetStoreProvider({ children }: { children: React.ReactNode }) {
       updateRiskProfile,
       updateStopLimits,
       toggleSimulationMode,
+      toggleIncludeReferenceOdds,
       resetPaperAccount,
       completeOnboarding,
       recordTicketBet,
@@ -711,6 +778,7 @@ export function BetStoreProvider({ children }: { children: React.ReactNode }) {
       updateRiskProfile,
       updateStopLimits,
       toggleSimulationMode,
+      toggleIncludeReferenceOdds,
       resetPaperAccount,
       completeOnboarding,
       recordTicketBet,

@@ -12,6 +12,12 @@ export type FormResult = "W" | "D" | "L";
 
 export type BetStatus = "pending" | "won" | "lost" | "void";
 
+export type OddsSourceType = "betano" | "reference" | "none";
+
+export type MatchDayLabel = "Hoy" | "Mañana";
+
+export type StatsSourceType = "api_football" | "no_vig_market" | "mock";
+
 export interface TeamRecentStats {
   last5: FormResult[];
   /** Win rate in current venue context (home win rate for home team, away win rate for away team) */
@@ -49,6 +55,8 @@ export interface MatchItem {
   commenceTime: string;
   status: MatchStatus;
   stats: MatchStats;
+  statsSource?: StatsSourceType;
+  dayLabel?: MatchDayLabel;
 }
 
 export interface BetanoOutcome {
@@ -60,7 +68,9 @@ export interface BetanoOutcome {
   side: "home" | "away" | "draw" | "over" | "under";
   point?: number;
   odds: number;
-  bookmaker: "betano";
+  bookmaker: string;
+  oddsSource?: "betano" | "reference";
+  bookmakerLabel?: string;
 }
 
 export interface BetanoOddsEntry {
@@ -68,8 +78,14 @@ export interface BetanoOddsEntry {
   homeTeam: string;
   awayTeam: string;
   availableOnBetano: boolean;
+  oddsSource: OddsSourceType;
+  bookmakerLabel: string;
   lastUpdated: string;
   outcomes: BetanoOutcome[];
+  sport?: SportType;
+  league?: string;
+  leagueCountry?: string;
+  commenceTime?: string;
 }
 
 export interface EvaluatedSelection extends BetanoOutcome {
@@ -79,17 +95,25 @@ export interface EvaluatedSelection extends BetanoOutcome {
   sport: SportType;
   league: string;
   commenceTime: string;
+  dayLabel: MatchDayLabel;
+  oddsSource: "betano" | "reference";
+  bookmakerLabel: string;
   estimatedProb: number;
   impliedProb: number;
   edge: number;
   expectedValue: number;
   isValueBet: boolean;
+  selectionTag: "value_ev" | "high_prob" | "standard";
   confidenceScore: number;
   reasoning: string;
 }
 
 export interface MatchWithAnalysis extends MatchItem {
   availableOnBetano: boolean;
+  oddsSource: OddsSourceType;
+  bookmakerLabel: string;
+  hasOdds: boolean;
+  dayLabel: MatchDayLabel;
   oddsLastUpdated: string | null;
   selections: EvaluatedSelection[];
   bestSelection: EvaluatedSelection | null;
@@ -122,6 +146,8 @@ export interface GeneratedTicket {
   expectedValuePct: number;
   kellyFractionUsed: number;
   rationale: string;
+  fallbackMode?: boolean;
+  tagLabel?: string;
 }
 
 export interface RiskConfig {
@@ -147,6 +173,7 @@ export interface RecordedSelectionSummary {
   odds: number;
   estimatedProb: number;
   isValueBet: boolean;
+  oddsSource?: "betano" | "reference";
 }
 
 export interface RecordedBet {
@@ -174,25 +201,46 @@ export interface BankrollSettings {
   initialPaperBalance: number;
   riskProfile: RiskProfile;
   isSimulationMode: boolean;
+  includeReferenceOdds: boolean;
   stopLossPct: number;
   stopWinPct: number;
   timezone: string;
   hasOnboarded: boolean;
 }
 
+export interface ApiDiagnostics {
+  provider: "api-football" | "the-odds-api" | "mock";
+  status: "ok" | "partial" | "error" | "mock";
+  httpStatus?: number;
+  errorDetail?: string;
+  remainingQuota?: string;
+  windowExtended24h?: boolean;
+  todayCount?: number;
+  tomorrowCount?: number;
+  betanoCount?: number;
+  referenceCount?: number;
+}
+
 export interface MatchesApiResponse {
   source: "live" | "mock";
   date: string;
+  tomorrowDate: string;
   timezone: string;
   updatedAt: string;
   matches: MatchItem[];
   notice?: string;
+  diagnostics?: ApiDiagnostics;
 }
 
 export interface OddsApiResponse {
   source: "live" | "mock";
   bookmaker: "betano";
+  date: string;
+  tomorrowDate: string;
+  timezone: string;
   updatedAt: string;
   oddsByMatch: Record<string, BetanoOddsEntry>;
+  oddsEntries: BetanoOddsEntry[];
   notice?: string;
+  diagnostics?: ApiDiagnostics;
 }

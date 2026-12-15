@@ -124,41 +124,67 @@ function pickUniqueMatchSelections(
   return picked;
 }
 
+export interface TicketGenerationOptions {
+  /** When true (default), includes both direct Betano odds and Market Reference consensus odds */
+  includeReferenceOdds?: boolean;
+}
+
 export interface TicketGenerationResult {
   tickets: GeneratedTicket[];
   totalAllocatedStake: number;
   budget: BankrollBudgetMetrics;
+  usedHighProbFallback: boolean;
+  eligibleMatchCount: number;
+  betanoMatchCount: number;
+  referenceMatchCount: number;
 }
 
 /**
- * Generates 3 ready-to-play tickets (A: Safe Singles, B: Balanced Parlay, C: Value/High Return)
- * using Fractional Kelly sizing while strictly respecting the daily bankroll cap.
+ * Generates ready-to-play tickets (A: Safe Singles, B: Balanced Parlay, C: Value/High Return)
+ * using Fractional Kelly sizing while respecting the daily bankroll cap.
+ * Guarantees ticket generation whenever >= 1 match has odds available, with a smart
+ * "Alta Probabilidad" fallback when no markets cross a strict EV+ threshold.
  */
 export function generateDailyTickets(
   analyzedMatches: MatchWithAnalysis[],
   balance: number,
   riskProfile: RiskProfile,
-  stakedToday = 0
+  stakedToday = 0,
+  options: TicketGenerationOptions = {}
 ): TicketGenerationResult {
+  const includeReferenceOdds = options.includeReferenceOdds ?? true;
   const budget = computeBankrollMetrics(balance, riskProfile, stakedToday);
   const { riskConfig, remainingDailyCap } = budget;
 
-  const availableSelections = analyzedMatches
-    .filter((m) => m.availableOnBetano)
-    .flatMap((m) => m.selections);
+  const betanoMatches = analyzedMatches.filter((m) => m.oddsSource === "betano" && m.hasOdds);
+  const referenceMatches = analyzedMatches.filter(
+    (m) => m.oddsSource === "reference" && m.hasOdds
+  );
+
+  const eligibleMatches = includeReferenceOdds
+    ? [...betanoMatches, ...referenceMatches]
+    : betanoMatches;
+
+  const availableSelections = eligibleMatches.flatMap((m) => m.selections);
 
   if (availableSelections.length === 0 || balance <= 0) {
     return {
       tickets: [],
       totalAllocatedStake: 0,
       budget,
+      usedHighProbFallback: false,
+      eligibleMatchCount: eligibleMatches.length,
+      betanoMatchCount: betanoMatches.length,
+      referenceMatchCount: referenceMatches.length,
     };
   }
 
-  // Work with active daily budget (if user already hit cap today, preview using dailyCap scaled down or remaining)
+  // Prefer Betano direct slightly over reference when scores are tied
+  const sourceBonus = (s: EvaluatedSelection) => (s.oddsSource === "betano" ? 0.015 : 0);
+
+  const hasStrictValueBets = availableSelections.some((s) => s.isValueBet);
   const effectiveBudget = remainingDailyCap > 0 ? remainingDailyCap : budget.dailyCap;
 
-  // Target budget shares across Ticket A (50%), Ticket B (30%), Ticket C (20%)
   const ticketABudgetMax = effectiveBudget * 0.52;
   const ticketBBudgetMax = effectiveBudget * 0.28;
   const ticketCBudgetMax = effectiveBudget * 0.2;
@@ -166,25 +192,29 @@ export function generateDailyTickets(
   const tickets: GeneratedTicket[] = [];
 
   // ---------------------------------------------------------------------------
-  // TICKET A — Seguras (Simples): 2 to 3 high-probability single bets
+  // TICKET A — Seguras (Simples): 1 to 3 highest-probability single bets
   // ---------------------------------------------------------------------------
-  const safeCandidates = [...availableSelections]
-    .filter((s) => s.odds >= 1.28 && s.odds <= 2.15 && s.estimatedProb >= 0.56)
+  const safePool = [...availableSelections]
+    .filter((s) => s.odds >= 1.15 && s.odds <= 2.3)
     .sort((a, b) => {
-      const scoreA = a.estimatedProb * 1.15 + Math.max(0, a.expectedValue) * 0.9;
-      const scoreB = b.estimatedProb * 1.15 + Math.max(0, b.expectedValue) * 0.9;
+      const scoreA =
+        a.estimatedProb * 1.2 + Math.max(-0.06, a.expectedValue) * 0.85 + sourceBonus(a);
+      const scoreB =
+        b.estimatedProb * 1.2 + Math.max(-0.06, b.expectedValue) * 0.85 + sourceBonus(b);
       return scoreB - scoreA;
     });
 
   const safePicks =
-    safeCandidates.length >= 2
-      ? pickUniqueMatchSelections(safeCandidates, 3)
+    safePool.length > 0
+      ? pickUniqueMatchSelections(safePool, Math.min(3, eligibleMatches.length))
       : pickUniqueMatchSelections(
           [...availableSelections].sort((a, b) => b.estimatedProb - a.estimatedProb),
-          Math.min(3, availableSelections.length)
+          Math.min(3, eligibleMatches.length)
         );
 
   if (safePicks.length > 0) {
+    const isFallbackA = !safePicks.some((p) => p.isValueBet);
+
     const rawAllocations = safePicks.map((sel) => {
       const kellyF = computeFractionalKelly(
         sel.estimatedProb,
@@ -192,8 +222,7 @@ export function generateDailyTickets(
         riskConfig.kellyMultiplier,
         riskConfig.maxSingleStakePct
       );
-      // Fallback to 65% of base unit for high-confidence anchors with tight vig
-      const appliedFraction = kellyF > 0 ? kellyF : riskConfig.baseUnitPct * 0.65;
+      const appliedFraction = kellyF > 0 ? kellyF : riskConfig.baseUnitPct * 0.7;
       const rawStake = balance * appliedFraction;
       return { sel, appliedFraction, rawStake };
     });
@@ -234,7 +263,7 @@ export function generateDailyTickets(
       code: "A",
       type: "safe_singles",
       title: "Ticket A — Seguras (Simples)",
-      subtitle: `${safePicks.length} apuestas individuales de alta probabilidad`,
+      subtitle: `${safePicks.length} ${safePicks.length === 1 ? "apuesta individual" : "apuestas individuales"} de mayor probabilidad`,
       selections: safePicks,
       singleAllocations,
       combinedOdds: weightedAvgOddsA,
@@ -245,98 +274,121 @@ export function generateDailyTickets(
       expectedValuePct: avgEvA,
       kellyFractionUsed:
         balance > 0 ? Math.round((totalStakeA / balance) * 1000) / 10 : 0,
-      rationale:
-        "Diseñado para proteger el bankroll: apuestas simples independientes que evitan el riesgo de perder todo por un solo partido.",
+      fallbackMode: isFallbackA,
+      tagLabel: isFallbackA ? "Alta Probabilidad" : "Value EV+",
+      rationale: isFallbackA
+        ? "Selecciones de mayor probabilidad real y menor margen de casa (no-vig) para operar con disciplina cuando el mercado está muy eficiente."
+        : "Diseñado para proteger el bankroll: apuestas simples independientes que evitan el riesgo de perder todo por un solo partido.",
     });
   }
 
   // ---------------------------------------------------------------------------
-  // TICKET B — Combinada Balanceada: 1 parlay of 2-3 controlled-risk selections
+  // TICKET B — Combinada Balanceada: 1 parlay of 2-3 uncorrelated selections
   // ---------------------------------------------------------------------------
-  const parlayCandidates = [...availableSelections]
-    .filter((s) => s.odds >= 1.38 && s.odds <= 2.25 && s.estimatedProb >= 0.52)
+  if (eligibleMatches.length >= 2) {
+    const parlayPool = [...availableSelections]
+      .filter((s) => s.odds >= 1.25 && s.odds <= 2.35)
+      .sort((a, b) => {
+        const scoreA =
+          a.estimatedProb * 0.95 + Math.max(-0.07, a.expectedValue) * 1.0 + sourceBonus(a);
+        const scoreB =
+          b.estimatedProb * 0.95 + Math.max(-0.07, b.expectedValue) * 1.0 + sourceBonus(b);
+        return scoreB - scoreA;
+      });
+
+    const parlayPicks = pickUniqueMatchSelections(
+      parlayPool.length >= 2
+        ? parlayPool
+        : [...availableSelections].sort((a, b) => b.estimatedProb - a.estimatedProb),
+      Math.min(3, eligibleMatches.length)
+    );
+
+    const trimmedParlayPicks =
+      parlayPicks.length === 3 &&
+      parlayPicks.reduce((acc, s) => acc * s.odds, 1) > 5.5
+        ? parlayPicks.slice(0, 2)
+        : parlayPicks;
+
+    if (trimmedParlayPicks.length >= 2) {
+      const combinedOddsB =
+        Math.round(trimmedParlayPicks.reduce((acc, s) => acc * s.odds, 1) * 100) / 100;
+      const combinedProbB = trimmedParlayPicks.reduce((acc, s) => acc * s.estimatedProb, 1);
+      const parlayEvB = combinedProbB * combinedOddsB - 1;
+      const isFallbackB = parlayEvB < 0.01;
+
+      const kellyParlay = computeFractionalKelly(
+        combinedProbB,
+        combinedOddsB,
+        riskConfig.kellyMultiplier * 0.75,
+        riskConfig.dailyCapPct * 0.3
+      );
+
+      const targetStakeB =
+        kellyParlay > 0
+          ? Math.min(ticketBBudgetMax, balance * kellyParlay)
+          : Math.min(ticketBBudgetMax, balance * riskConfig.baseUnitPct * 0.65);
+
+      const stakeB = Math.max(1, roundMoney(targetStakeB));
+      const potentialReturnB = roundMoney(stakeB * combinedOddsB);
+      const netProfitB = roundMoney(potentialReturnB - stakeB);
+      const confidenceB = Math.round(
+        Math.min(86, Math.max(34, combinedProbB * 115 + Math.max(0, parlayEvB) * 35))
+      );
+
+      tickets.push({
+        id: "ticket-b-balanced-parlay",
+        code: "B",
+        type: "balanced_parlay",
+        title: "Ticket B — Combinada Balanceada",
+        subtitle: `Parlay de ${trimmedParlayPicks.length} selecciones con riesgo controlado`,
+        selections: trimmedParlayPicks,
+        combinedOdds: combinedOddsB,
+        stake: stakeB,
+        potentialReturn: potentialReturnB,
+        netProfit: netProfitB,
+        confidencePct: confidenceB,
+        expectedValuePct: Math.round(parlayEvB * 1000) / 10,
+        kellyFractionUsed: balance > 0 ? Math.round((stakeB / balance) * 1000) / 10 : 0,
+        fallbackMode: isFallbackB,
+        tagLabel: isFallbackB ? "Alta Probabilidad" : "Value EV+",
+        rationale: isFallbackB
+          ? "Combinada armada con los favoritos más sólidos y menor overround del mercado actual en partidos sin correlación."
+          : "Combina selecciones sin correlación entre distintos partidos para multiplicar la cuota manteniendo probabilidad conjunta saludable.",
+      });
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // TICKET C — Valor / Retorno Alto: 1 EV+ pick or best attractive-odds fallback
+  // ---------------------------------------------------------------------------
+  const usedInSafe = new Set(safePicks.map((s) => s.selectionId));
+  const strictValueHigh = [...availableSelections]
+    .filter((s) => s.isValueBet && s.odds >= 1.85)
+    .sort((a, b) => b.expectedValue - a.expectedValue);
+
+  const attractiveFallback = [...availableSelections]
+    .filter((s) => s.odds >= 1.65 && s.odds <= 3.4)
     .sort((a, b) => {
-      const scoreA = a.estimatedProb * 0.8 + a.expectedValue * 1.1;
-      const scoreB = b.estimatedProb * 0.8 + b.expectedValue * 1.1;
+      // Maximize probability + lowest house margin (closest EV to 0+)
+      const scoreA = a.estimatedProb * 0.65 + a.expectedValue * 1.4 + sourceBonus(a);
+      const scoreB = b.estimatedProb * 0.65 + b.expectedValue * 1.4 + sourceBonus(b);
       return scoreB - scoreA;
     });
 
-  // Prefer picks that diversify across leagues/matches; target 2-3 legs with combined odds ~2.5-4.8
-  const parlayPicks = pickUniqueMatchSelections(
-    parlayCandidates.length >= 2 ? parlayCandidates : availableSelections,
-    3
+  const anyRemaining = [...availableSelections].sort(
+    (a, b) => b.expectedValue - a.expectedValue || b.estimatedProb - a.estimatedProb
   );
 
-  // If 3 legs make combined odds too aggressive (>5.2), trim to top 2 legs
-  const trimmedParlayPicks =
-    parlayPicks.length === 3 &&
-    parlayPicks.reduce((acc, s) => acc * s.odds, 1) > 5.2
-      ? parlayPicks.slice(0, 2)
-      : parlayPicks;
-
-  if (trimmedParlayPicks.length >= 2) {
-    const combinedOddsB =
-      Math.round(trimmedParlayPicks.reduce((acc, s) => acc * s.odds, 1) * 100) / 100;
-    const combinedProbB = trimmedParlayPicks.reduce((acc, s) => acc * s.estimatedProb, 1);
-    const parlayEvB = combinedProbB * combinedOddsB - 1;
-
-    const kellyParlay = computeFractionalKelly(
-      combinedProbB,
-      combinedOddsB,
-      riskConfig.kellyMultiplier * 0.75,
-      riskConfig.dailyCapPct * 0.3
-    );
-
-    const targetStakeB =
-      kellyParlay > 0
-        ? Math.min(ticketBBudgetMax, balance * kellyParlay)
-        : Math.min(ticketBBudgetMax, balance * riskConfig.baseUnitPct * 0.75);
-
-    const stakeB = Math.max(1, roundMoney(targetStakeB));
-    const potentialReturnB = roundMoney(stakeB * combinedOddsB);
-    const netProfitB = roundMoney(potentialReturnB - stakeB);
-    const confidenceB = Math.round(
-      Math.min(84, Math.max(32, combinedProbB * 115 + Math.max(0, parlayEvB) * 35))
-    );
-
-    tickets.push({
-      id: "ticket-b-balanced-parlay",
-      code: "B",
-      type: "balanced_parlay",
-      title: "Ticket B — Combinada Balanceada",
-      subtitle: `Parlay de ${trimmedParlayPicks.length} selecciones con riesgo controlado`,
-      selections: trimmedParlayPicks,
-      combinedOdds: combinedOddsB,
-      stake: stakeB,
-      potentialReturn: potentialReturnB,
-      netProfit: netProfitB,
-      confidencePct: confidenceB,
-      expectedValuePct: Math.round(parlayEvB * 1000) / 10,
-      kellyFractionUsed: balance > 0 ? Math.round((stakeB / balance) * 1000) / 10 : 0,
-      rationale:
-        "Combina selecciones sin correlación entre distintos partidos para multiplicar la cuota manteniendo probabilidad conjunta saludable.",
-    });
-  }
-
-  // ---------------------------------------------------------------------------
-  // TICKET C — Valor / Retorno Alto: 1 lower-stake EV+ value selection
-  // ---------------------------------------------------------------------------
-  const usedInSafe = new Set(safePicks.map((s) => s.selectionId));
-  const valueHighCandidates = [...availableSelections]
-    .filter((s) => s.isValueBet && s.odds >= 1.95)
-    .sort((a, b) => b.expectedValue - a.expectedValue);
-
-  const fallbackValueCandidates = [...availableSelections]
-    .filter((s) => s.odds >= 1.85)
-    .sort((a, b) => b.expectedValue - a.expectedValue);
-
   const valuePick =
-    valueHighCandidates.find((s) => !usedInSafe.has(s.selectionId)) ??
-    valueHighCandidates[0] ??
-    fallbackValueCandidates.find((s) => !usedInSafe.has(s.selectionId)) ??
-    fallbackValueCandidates[0];
+    strictValueHigh.find((s) => !usedInSafe.has(s.selectionId)) ??
+    strictValueHigh[0] ??
+    attractiveFallback.find((s) => !usedInSafe.has(s.selectionId)) ??
+    attractiveFallback[0] ??
+    anyRemaining.find((s) => !usedInSafe.has(s.selectionId)) ??
+    anyRemaining[0];
 
   if (valuePick) {
+    const isFallbackC = !valuePick.isValueBet;
     const kellyValue = computeFractionalKelly(
       valuePick.estimatedProb,
       valuePick.odds,
@@ -357,8 +409,12 @@ export function generateDailyTickets(
       id: "ticket-c-value-high-return",
       code: "C",
       type: "value_high_return",
-      title: "Ticket C — Valor / Retorno Alto",
-      subtitle: "Selección EV+ con mayor margen matemático sobre Betano",
+      title: isFallbackC
+        ? "Ticket C — Retorno Controlado"
+        : "Ticket C — Valor / Retorno Alto",
+      subtitle: isFallbackC
+        ? "Mejor relación cuota / probabilidad real disponible hoy"
+        : "Selección EV+ con mayor margen matemático",
       selections: [valuePick],
       combinedOdds: valuePick.odds,
       stake: stakeC,
@@ -367,12 +423,15 @@ export function generateDailyTickets(
       confidencePct: valuePick.confidenceScore,
       expectedValuePct: Math.round(valuePick.expectedValue * 1000) / 10,
       kellyFractionUsed: balance > 0 ? Math.round((stakeC / balance) * 1000) / 10 : 0,
-      rationale:
-        "Stake reducido por Criterio de Kelly fraccionado: captura asimetría donde nuestra probabilidad real supera claramente a la cuota de Betano.",
+      fallbackMode: isFallbackC,
+      tagLabel: isFallbackC ? "Alta Probabilidad" : "Value EV+",
+      rationale: isFallbackC
+        ? "Sin desfase EV+ estricto en este corte: se selecciona la cuota de mayor eficiencia (menor margen de casa) con stake reducido."
+        : "Stake reducido por Criterio de Kelly fraccionado: captura asimetría donde nuestra probabilidad real supera claramente a la cuota del mercado.",
     });
   }
 
-  // Final daily cap guard across all 3 tickets
+  // Final daily cap guard across all generated tickets
   const totalRawStake = tickets.reduce((sum, t) => sum + t.stake, 0);
   if (totalRawStake > effectiveBudget && effectiveBudget > 0) {
     const factor = effectiveBudget / totalRawStake;
@@ -411,6 +470,10 @@ export function generateDailyTickets(
     tickets,
     totalAllocatedStake,
     budget,
+    usedHighProbFallback: !hasStrictValueBets,
+    eligibleMatchCount: eligibleMatches.length,
+    betanoMatchCount: betanoMatches.length,
+    referenceMatchCount: referenceMatches.length,
   };
 }
 
