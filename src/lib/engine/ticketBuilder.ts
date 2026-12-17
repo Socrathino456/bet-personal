@@ -154,8 +154,45 @@ function pickDiverseMatchSelections(
   return picked;
 }
 
+export const BANKER_MIN_PROBABILITY = 0.8;
+export const MAX_REPEATED_MATCH_EXPOSURE_PCT = 0.04; // 4% max combined exposure on any repeated match
+
+const HIGH_VARIANCE_MARKETS: ReadonlySet<MarketType> = new Set([
+  "btts",
+  "corners",
+  "cards",
+  "shots_on_target",
+  "spreads",
+]);
+
+/**
+ * Only low-variance selections with estimatedProb >= 80% qualify for the controlled
+ * Banker exception when strict diversification is relaxed.
+ * High-variance markets (BTTS, Cards, Corners, Shots on Target, Spreads, Football Over 2.5+)
+ * are NEVER allowed to repeat across tickets.
+ */
+export function isEligibleBankerSelection(sel: EvaluatedSelection): boolean {
+  if (sel.isSpecialEstimate) return false;
+  if (sel.estimatedProb < BANKER_MIN_PROBABILITY) return false;
+  if (HIGH_VARIANCE_MARKETS.has(sel.marketType)) return false;
+
+  if (sel.marketType === "double_chance") return true;
+  if (sel.marketType === "h2h") return sel.side !== "draw";
+  if (sel.marketType === "totals") {
+    if (sel.sport === "football") {
+      if (sel.side === "over" && (sel.point ?? 2.5) <= 1.5) return true;
+      if (sel.side === "under" && (sel.point ?? 2.5) >= 3.5) return true;
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
 export interface TicketGenerationOptions {
   includeReferenceOdds?: boolean;
+  /** Default true: strictly forbids repeating any matchId across Ticket A, B, and C */
+  noRepeatMatches?: boolean;
   nowMs?: number;
 }
 
@@ -167,14 +204,21 @@ export interface TicketGenerationResult {
   eligibleMatchCount: number;
   betanoMatchCount: number;
   referenceMatchCount: number;
+  strictNoRepeat: boolean;
+  repeatedMatchIds: string[];
+  repeatedMatchCount: number;
+  repeatedBankerSelectionId: string | null;
+  repeatedMatchExposurePct: number | null;
 }
 
 /**
- * Generates 3 diverse tickets prioritizing 1. Football -> 2. NBA (never letting "Other" displace them):
- * - Strictly excludes any match already started, starting within <= 5 minutes, or with a non-scheduled status.
- * - Ticket A: Seguras / Base (Double Chance, Over 1.5 goals, NBA Totals, solid anchors)
- * - Ticket B: Combinada Variada (2-3 uncorrelated legs mixing distinct market types)
- * - Ticket C: Especiales / Valor (EV+ or best projection in BTTS, Over 2.5, Corners, Cards, Shots on Target)
+ * Generates up to 3 independent tickets prioritizing 1. Football -> 2. NBA:
+ * - Strictly excludes any match already started, starting within <= 5 minutes, or non-scheduled.
+ * - Default (noRepeatMatches = true): ZERO repeated matchIds across Ticket A, B, and C
+ *   (no duplicate picks and no correlated markets from the same match).
+ * - Controlled Banker exception (only when noRepeatMatches = false): allows at most 1 repeated
+ *   low-variance selection with estimatedProb >= 80% across max 2 tickets, capping combined
+ *   exposure on that match at <= 4% of total bankroll.
  */
 export function generateDailyTickets(
   analyzedMatches: MatchWithAnalysis[],
@@ -184,6 +228,7 @@ export function generateDailyTickets(
   options: TicketGenerationOptions = {}
 ): TicketGenerationResult {
   const includeReferenceOdds = options.includeReferenceOdds ?? true;
+  const strictNoRepeat = options.noRepeatMatches ?? true;
   const effectiveNowMs = options.nowMs ?? Date.now();
   const budget = computeBankrollMetrics(balance, riskProfile, stakedToday);
   const { riskConfig, remainingDailyCap } = budget;
@@ -221,8 +266,22 @@ export function generateDailyTickets(
       eligibleMatchCount: eligibleMatches.length,
       betanoMatchCount: betanoMatches.length,
       referenceMatchCount: referenceMatches.length,
+      strictNoRepeat,
+      repeatedMatchIds: [],
+      repeatedMatchCount: 0,
+      repeatedBankerSelectionId: null,
+      repeatedMatchExposurePct: null,
     };
   }
+
+  // Cross-ticket diversification registries
+  const usedMatchIdsAcrossTickets = new Set<string>();
+  const usedSelectionIdsAcrossTickets = new Set<string>();
+  const matchStakeExposure = new Map<string, number>();
+  const maxRepeatedMatchExposure = roundMoney(balance * MAX_REPEATED_MATCH_EXPOSURE_PCT);
+
+  let repeatedBankerMatchId: string | null = null;
+  let repeatedBankerSelectionId: string | null = null;
 
   // Weight Football highest (Priority 1), then NBA (Priority 2), plus slight Betano direct bonus
   const priorityScoreBonus = (s: EvaluatedSelection) => {
@@ -247,10 +306,12 @@ export function generateDailyTickets(
   const safePool = [...basePool]
     .filter((s) => s.odds >= 1.14 && s.odds <= 2.15 && s.estimatedProb >= 0.55)
     .sort((a, b) => {
-      // Bonus for high-safety non-1X2 markets (Double Chance, Over 1.5 / Under 3.5, NBA Totals)
       const safeMarketBonus = (s: EvaluatedSelection) => {
         if (s.marketType === "double_chance") return 0.06;
-        if (s.marketType === "totals" && (s.point === 1.5 || s.point === 3.5 || s.sport === "basketball")) {
+        if (
+          s.marketType === "totals" &&
+          (s.point === 1.5 || s.point === 3.5 || s.sport === "basketball")
+        ) {
           return 0.05;
         }
         return 0;
@@ -268,10 +329,19 @@ export function generateDailyTickets(
       return scoreB - scoreA;
     });
 
-  const targetSafeCount = Math.min(3, eligibleMatches.length);
-  const safeCandidates = safePool.length > 0 ? safePool : [...basePool].sort((a, b) => b.estimatedProb - a.estimatedProb);
+  // Allocate Ticket A leg count proportionally so B and C get distinct, independent matches
+  const targetSafeCount =
+    eligibleMatches.length >= 6
+      ? 3
+      : eligibleMatches.length === 5
+        ? 2
+        : 1;
 
-  // Build Ticket A mixing Football (Double Chance / Totals / Favorite) + 1 NBA pick if available
+  const safeCandidates =
+    safePool.length > 0
+      ? safePool
+      : [...basePool].sort((a, b) => b.estimatedProb - a.estimatedProb);
+
   const safePicks: EvaluatedSelection[] = [];
   const usedSafeMatches = new Set<string>();
 
@@ -298,13 +368,14 @@ export function generateDailyTickets(
     }
   }
 
-  // Fill any remaining slots
   for (const c of safeCandidates) {
     if (safePicks.length >= targetSafeCount) break;
     if (usedSafeMatches.has(c.matchId)) continue;
     safePicks.push(c);
     usedSafeMatches.add(c.matchId);
   }
+
+  let ticketARef: GeneratedTicket | null = null;
 
   if (safePicks.length > 0) {
     const isFallbackA = !safePicks.some((p) => p.isValueBet);
@@ -322,7 +393,8 @@ export function generateDailyTickets(
     });
 
     const rawTotalA = rawAllocations.reduce((sum, item) => sum + item.rawStake, 0);
-    const scaleA = rawTotalA > ticketABudgetMax && rawTotalA > 0 ? ticketABudgetMax / rawTotalA : 1;
+    const scaleA =
+      rawTotalA > ticketABudgetMax && rawTotalA > 0 ? ticketABudgetMax / rawTotalA : 1;
 
     const singleAllocations: TicketSingleAllocation[] = rawAllocations.map(
       ({ sel, appliedFraction, rawStake }) => {
@@ -330,7 +402,7 @@ export function generateDailyTickets(
         const potentialReturn = roundMoney(stake * sel.odds);
         const netProfit = roundMoney(potentialReturn - stake);
         return {
-          selection: sel,
+          selection: { ...sel, isRepeatedBanker: false },
           stake,
           potentialReturn,
           netProfit,
@@ -339,11 +411,24 @@ export function generateDailyTickets(
       }
     );
 
+    singleAllocations.forEach((alloc) => {
+      usedMatchIdsAcrossTickets.add(alloc.selection.matchId);
+      usedSelectionIdsAcrossTickets.add(alloc.selection.selectionId);
+      matchStakeExposure.set(
+        alloc.selection.matchId,
+        roundMoney((matchStakeExposure.get(alloc.selection.matchId) ?? 0) + alloc.stake)
+      );
+    });
+
     const totalStakeA = roundMoney(singleAllocations.reduce((s, a) => s + a.stake, 0));
-    const totalReturnA = roundMoney(singleAllocations.reduce((s, a) => s + a.potentialReturn, 0));
+    const totalReturnA = roundMoney(
+      singleAllocations.reduce((s, a) => s + a.potentialReturn, 0)
+    );
     const totalNetProfitA = roundMoney(totalReturnA - totalStakeA);
     const weightedAvgOddsA =
-      totalStakeA > 0 ? Math.round((totalReturnA / totalStakeA) * 100) / 100 : safePicks[0].odds;
+      totalStakeA > 0
+        ? Math.round((totalReturnA / totalStakeA) * 100) / 100
+        : safePicks[0].odds;
     const avgConfidenceA = Math.round(
       safePicks.reduce((s, p) => s + p.confidenceScore, 0) / safePicks.length
     );
@@ -352,13 +437,13 @@ export function generateDailyTickets(
         (safePicks.reduce((s, p) => s + p.expectedValue, 0) / safePicks.length) * 1000
       ) / 10;
 
-    tickets.push({
+    ticketARef = {
       id: "ticket-a-safe-singles",
       code: "A",
       type: "safe_singles",
       title: "Ticket A — Seguras / Base",
-      subtitle: `${safePicks.length} simples (Doble Op., Goles, Totales NBA y favoritos)`,
-      selections: safePicks,
+      subtitle: `${safePicks.length} ${safePicks.length === 1 ? "simple" : "simples"} (Doble Op., Goles, Totales NBA y favoritos)`,
+      selections: singleAllocations.map((a) => a.selection),
       singleAllocations,
       combinedOdds: weightedAvgOddsA,
       stake: totalStakeA,
@@ -371,47 +456,121 @@ export function generateDailyTickets(
       fallbackMode: isFallbackA,
       tagLabel: isFallbackA ? "Alta Probabilidad" : "Value EV+",
       rationale:
-        "Prioriza Fútbol y NBA usando mercados de alta probabilidad (Doble Oportunidad, goles o totales) para cuidar el bankroll sin depender solo de 1X2.",
-    });
+        "Prioriza Fútbol y NBA usando mercados de alta probabilidad (Doble Oportunidad, goles o totales) en partidos independientes para cuidar el bankroll.",
+    };
+    tickets.push(ticketARef);
   }
 
   // ---------------------------------------------------------------------------
-  // TICKET B — Combinada Variada (2 a 3 selecciones mezclando distintos mercados)
+  // TICKET B — Combinada Variada (2 a 3 selecciones en partidos distintos a Ticket A)
   // ---------------------------------------------------------------------------
-  if (eligibleMatches.length >= 2) {
-    const parlayCandidates = [...basePool]
+  const unusedMatchesAfterA = eligibleMatches.filter(
+    (m) => !usedMatchIdsAcrossTickets.has(m.id)
+  );
+
+  // Identify optional Banker >=80% candidate from Ticket A ONLY when strictNoRepeat is OFF
+  let optionalBankerFromA: EvaluatedSelection | null = null;
+  if (!strictNoRepeat && ticketARef?.singleAllocations) {
+    const eligibleBankers = ticketARef.singleAllocations
+      .filter((alloc) => {
+        if (!isEligibleBankerSelection(alloc.selection)) return false;
+        const alreadyExposed = matchStakeExposure.get(alloc.selection.matchId) ?? 0;
+        const remainingRoom = roundMoney(maxRepeatedMatchExposure - alreadyExposed);
+        return remainingRoom >= 1;
+      })
+      .sort((a, b) => b.selection.estimatedProb - a.selection.estimatedProb);
+
+    optionalBankerFromA = eligibleBankers[0]?.selection ?? null;
+  }
+
+  const unusedBasePoolForB = basePool.filter(
+    (s) =>
+      !usedMatchIdsAcrossTickets.has(s.matchId) &&
+      !usedSelectionIdsAcrossTickets.has(s.selectionId)
+  );
+
+  const canBuildParlayWithFreshOnly = unusedMatchesAfterA.length >= 2;
+  const canBuildParlayWithBanker =
+    !strictNoRepeat && optionalBankerFromA !== null && unusedMatchesAfterA.length >= 1;
+
+  if (canBuildParlayWithFreshOnly || canBuildParlayWithBanker) {
+    const parlayCandidates = [...unusedBasePoolForB]
       .filter((s) => s.odds >= 1.24 && s.odds <= 2.35 && s.estimatedProb >= 0.48)
       .sort((a, b) => {
         const scoreA =
-          a.estimatedProb * 0.92 + Math.max(-0.07, a.expectedValue) * 1.0 + priorityScoreBonus(a);
+          a.estimatedProb * 0.92 +
+          Math.max(-0.07, a.expectedValue) * 1.0 +
+          priorityScoreBonus(a);
         const scoreB =
-          b.estimatedProb * 0.92 + Math.max(-0.07, b.expectedValue) * 1.0 + priorityScoreBonus(b);
+          b.estimatedProb * 0.92 +
+          Math.max(-0.07, b.expectedValue) * 1.0 +
+          priorityScoreBonus(b);
         return scoreB - scoreA;
       });
 
     const effectiveParlayPool =
       parlayCandidates.length >= 2
         ? parlayCandidates
-        : [...basePool].sort((a, b) => b.estimatedProb - a.estimatedProb);
+        : [...unusedBasePoolForB].sort((a, b) => b.estimatedProb - a.estimatedProb);
+
+    // Reserve 1 unused match for Ticket C whenever >= 3 unused matches remain after A
+    const maxFreshLegsForB =
+      unusedMatchesAfterA.length >= 4
+        ? 3
+        : unusedMatchesAfterA.length === 3
+          ? 2
+          : unusedMatchesAfterA.length === 2
+            ? !strictNoRepeat && optionalBankerFromA
+              ? 1
+              : 2
+            : 1;
+
+    // Decide whether to activate the single Banker >=80% exception (only when strictNoRepeat === false)
+    const strongUnusedMatchesCount = new Set(
+      effectiveParlayPool
+        .filter((s) => s.estimatedProb >= 0.58 || s.isValueBet)
+        .map((s) => s.matchId)
+    ).size;
+
+    const shouldUseBankerInB =
+      !strictNoRepeat &&
+      optionalBankerFromA !== null &&
+      (unusedMatchesAfterA.length < 3 ||
+        strongUnusedMatchesCount < 2 ||
+        optionalBankerFromA.estimatedProb >= BANKER_MIN_PROBABILITY);
 
     const parlayPicks: EvaluatedSelection[] = [];
     const usedParlayMatches = new Set<string>();
     const usedParlayMarkets = new Set<MarketType>();
 
-    // Leg 1: Football Goals or BTTS
+    let usedBankerInThisParlay = false;
+    if (shouldUseBankerInB && optionalBankerFromA) {
+      parlayPicks.push({ ...optionalBankerFromA, isRepeatedBanker: true });
+      usedParlayMatches.add(optionalBankerFromA.matchId);
+      usedParlayMarkets.add(optionalBankerFromA.marketType);
+      usedBankerInThisParlay = true;
+    }
+
+    const targetTotalLegsB = Math.min(
+      3,
+      maxFreshLegsForB + (usedBankerInThisParlay ? 1 : 0)
+    );
+
+    // Leg 1 (fresh): Football Goals or BTTS
     const goalsOrBttsLeg = effectiveParlayPool.find(
       (s) =>
         s.sport === "football" &&
         (s.marketType === "totals" || s.marketType === "btts") &&
-        !usedParlayMatches.has(s.matchId)
+        !usedParlayMatches.has(s.matchId) &&
+        !usedParlayMarkets.has(s.marketType)
     );
-    if (goalsOrBttsLeg) {
-      parlayPicks.push(goalsOrBttsLeg);
+    if (goalsOrBttsLeg && parlayPicks.length < targetTotalLegsB) {
+      parlayPicks.push({ ...goalsOrBttsLeg, isRepeatedBanker: false });
       usedParlayMatches.add(goalsOrBttsLeg.matchId);
       usedParlayMarkets.add(goalsOrBttsLeg.marketType);
     }
 
-    // Leg 2: Football Double Chance or H2H (different match & different market type)
+    // Leg 2 (fresh): Football Double Chance or H2H (different match & different market type)
     const resultOrDcLeg = effectiveParlayPool.find(
       (s) =>
         s.sport === "football" &&
@@ -419,13 +578,13 @@ export function generateDailyTickets(
         !usedParlayMatches.has(s.matchId) &&
         !usedParlayMarkets.has(s.marketType)
     );
-    if (resultOrDcLeg) {
-      parlayPicks.push(resultOrDcLeg);
+    if (resultOrDcLeg && parlayPicks.length < targetTotalLegsB) {
+      parlayPicks.push({ ...resultOrDcLeg, isRepeatedBanker: false });
       usedParlayMatches.add(resultOrDcLeg.matchId);
       usedParlayMarkets.add(resultOrDcLeg.marketType);
     }
 
-    // Leg 3: Corners/Cards with real odds OR NBA (Spread / Totals / ML)
+    // Leg 3 (fresh): Corners/Cards with real odds OR NBA (Spread / Totals / ML)
     const thirdDiverseLeg =
       effectiveParlayPool.find(
         (s) =>
@@ -443,17 +602,17 @@ export function generateDailyTickets(
       ) ??
       effectiveParlayPool.find((s) => !usedParlayMatches.has(s.matchId));
 
-    if (thirdDiverseLeg && parlayPicks.length < 3) {
-      parlayPicks.push(thirdDiverseLeg);
+    if (thirdDiverseLeg && parlayPicks.length < targetTotalLegsB) {
+      parlayPicks.push({ ...thirdDiverseLeg, isRepeatedBanker: false });
       usedParlayMatches.add(thirdDiverseLeg.matchId);
       usedParlayMarkets.add(thirdDiverseLeg.marketType);
     }
 
-    // Fill up to 2 legs minimum if needed
+    // Fill remaining fresh legs up to targetTotalLegsB
     for (const c of effectiveParlayPool) {
-      if (parlayPicks.length >= Math.min(3, eligibleMatches.length)) break;
+      if (parlayPicks.length >= targetTotalLegsB) break;
       if (usedParlayMatches.has(c.matchId)) continue;
-      parlayPicks.push(c);
+      parlayPicks.push({ ...c, isRepeatedBanker: false });
       usedParlayMatches.add(c.matchId);
     }
 
@@ -466,7 +625,10 @@ export function generateDailyTickets(
     if (trimmedParlayPicks.length >= 2) {
       const combinedOddsB =
         Math.round(trimmedParlayPicks.reduce((acc, s) => acc * s.odds, 1) * 100) / 100;
-      const combinedProbB = trimmedParlayPicks.reduce((acc, s) => acc * s.estimatedProb, 1);
+      const combinedProbB = trimmedParlayPicks.reduce(
+        (acc, s) => acc * s.estimatedProb,
+        1
+      );
       const parlayEvB = combinedProbB * combinedOddsB - 1;
       const isFallbackB = parlayEvB < 0.01;
 
@@ -477,58 +639,129 @@ export function generateDailyTickets(
         riskConfig.dailyCapPct * 0.3
       );
 
-      const targetStakeB =
+      let targetStakeB =
         kellyParlay > 0
           ? Math.min(ticketBBudgetMax, balance * kellyParlay)
           : Math.min(ticketBBudgetMax, balance * riskConfig.baseUnitPct * 0.65);
 
-      const stakeB = Math.max(1, roundMoney(targetStakeB));
-      const potentialReturnB = roundMoney(stakeB * combinedOddsB);
-      const netProfitB = roundMoney(potentialReturnB - stakeB);
-      const confidenceB = Math.round(
-        Math.min(86, Math.max(34, combinedProbB * 115 + Math.max(0, parlayEvB) * 35))
-      );
+      const bankerLegInFinalB = trimmedParlayPicks.find((p) => p.isRepeatedBanker);
+      let exposureCapApplied = false;
 
-      tickets.push({
-        id: "ticket-b-balanced-parlay",
-        code: "B",
-        type: "balanced_parlay",
-        title: "Ticket B — Combinada Variada",
-        subtitle: `Parlay de ${trimmedParlayPicks.length} mercados distintos sin correlación`,
-        selections: trimmedParlayPicks,
-        combinedOdds: combinedOddsB,
-        stake: stakeB,
-        potentialReturn: potentialReturnB,
-        netProfit: netProfitB,
-        confidencePct: confidenceB,
-        expectedValuePct: Math.round(parlayEvB * 1000) / 10,
-        kellyFractionUsed: balance > 0 ? Math.round((stakeB / balance) * 1000) / 10 : 0,
-        fallbackMode: isFallbackB,
-        tagLabel: isFallbackB ? "Alta Probabilidad" : "Value EV+",
-        rationale:
-          "Combina distintos tipos de mercado (Goles/BTTS + Doble Oportunidad/Resultado + NBA o Especiales) en partidos independientes para diversificar riesgo.",
-      });
+      // Enforce <= 4% total bankroll exposure cap on the repeated Banker match
+      if (bankerLegInFinalB) {
+        const prevExposure = matchStakeExposure.get(bankerLegInFinalB.matchId) ?? 0;
+        const maxRemainingForMatch = roundMoney(
+          Math.max(0, maxRepeatedMatchExposure - prevExposure)
+        );
+        if (targetStakeB > maxRemainingForMatch) {
+          targetStakeB = maxRemainingForMatch;
+          exposureCapApplied = true;
+        }
+      }
+
+      const stakeB = bankerLegInFinalB
+        ? roundMoney(targetStakeB)
+        : Math.max(1, roundMoney(targetStakeB));
+
+      if (stakeB >= 1) {
+        const potentialReturnB = roundMoney(stakeB * combinedOddsB);
+        const netProfitB = roundMoney(potentialReturnB - stakeB);
+        const confidenceB = Math.round(
+          Math.min(86, Math.max(34, combinedProbB * 115 + Math.max(0, parlayEvB) * 35))
+        );
+
+        // If Banker exception was used, propagate isRepeatedBanker badge back onto Ticket A as well
+        if (bankerLegInFinalB) {
+          repeatedBankerMatchId = bankerLegInFinalB.matchId;
+          repeatedBankerSelectionId = bankerLegInFinalB.selectionId;
+          if (ticketARef) {
+            ticketARef.selections = ticketARef.selections.map((s) =>
+              s.selectionId === bankerLegInFinalB.selectionId
+                ? { ...s, isRepeatedBanker: true }
+                : s
+            );
+            if (ticketARef.singleAllocations) {
+              ticketARef.singleAllocations = ticketARef.singleAllocations.map((alloc) =>
+                alloc.selection.selectionId === bankerLegInFinalB.selectionId
+                  ? {
+                      ...alloc,
+                      selection: { ...alloc.selection, isRepeatedBanker: true },
+                    }
+                  : alloc
+              );
+            }
+          }
+        }
+
+        trimmedParlayPicks.forEach((leg) => {
+          usedMatchIdsAcrossTickets.add(leg.matchId);
+          usedSelectionIdsAcrossTickets.add(leg.selectionId);
+          matchStakeExposure.set(
+            leg.matchId,
+            roundMoney((matchStakeExposure.get(leg.matchId) ?? 0) + stakeB)
+          );
+        });
+
+        tickets.push({
+          id: "ticket-b-balanced-parlay",
+          code: "B",
+          type: "balanced_parlay",
+          title: "Ticket B — Combinada Variada",
+          subtitle: bankerLegInFinalB
+            ? `Parlay de ${trimmedParlayPicks.length} selecciones (incluye 1 Banker ≥80% · tope 4% bankroll)`
+            : `Parlay de ${trimmedParlayPicks.length} partidos independientes sin correlación`,
+          selections: trimmedParlayPicks,
+          combinedOdds: combinedOddsB,
+          stake: stakeB,
+          potentialReturn: potentialReturnB,
+          netProfit: netProfitB,
+          confidencePct: confidenceB,
+          expectedValuePct: Math.round(parlayEvB * 1000) / 10,
+          kellyFractionUsed:
+            balance > 0 ? Math.round((stakeB / balance) * 1000) / 10 : 0,
+          fallbackMode: isFallbackB,
+          tagLabel: isFallbackB ? "Alta Probabilidad" : "Value EV+",
+          rationale: bankerLegInFinalB
+            ? exposureCapApplied
+              ? "Usa 1 Banker ≥80% de baja varianza junto a partidos distintos; el stake fue ajustado automáticamente para no superar el 4% de exposición total en ese encuentro."
+              : "Combina 1 Banker ≥80% de baja varianza con partidos independientes respetando el tope máximo del 4% de exposición por partido."
+            : "Combina distintos tipos de mercado (Goles/BTTS + Doble Oportunidad/Resultado + NBA o Especiales) en partidos 100% independientes del Ticket A.",
+        });
+      }
     }
   }
 
   // ---------------------------------------------------------------------------
-  // TICKET C — Especiales / Valor (EV+): BTTS, Over 2.5, Córners, Tarjetas o Remates al arco
+  // TICKET C — Especiales / Valor (EV+): STRICTLY fresh matchId (NEVER repeats A or B)
   // ---------------------------------------------------------------------------
-  const usedInSafe = new Set(safePicks.map((s) => s.selectionId));
   const isSpecialValueMarket = (s: EvaluatedSelection) =>
     s.marketType === "btts" ||
     s.marketType === "corners" ||
     s.marketType === "cards" ||
     s.marketType === "shots_on_target" ||
-    (s.marketType === "totals" && s.sport === "football" && s.side === "over" && (s.point ?? 0) >= 2.5);
+    (s.marketType === "totals" &&
+      s.sport === "football" &&
+      s.side === "over" &&
+      (s.point ?? 0) >= 2.5);
 
-  // 1. Live-odds EV+ in special/goals markets
-  const liveSpecialEv = [...liveOddsSelections]
+  // Only selections from matches NOT used in Ticket A or Ticket B
+  const unusedLiveForC = liveOddsSelections.filter(
+    (s) => !usedMatchIdsAcrossTickets.has(s.matchId)
+  );
+  const unusedAllForC = allSelections.filter(
+    (s) => !usedMatchIdsAcrossTickets.has(s.matchId)
+  );
+  const unusedBaseForC = basePool.filter(
+    (s) => !usedMatchIdsAcrossTickets.has(s.matchId)
+  );
+
+  // 1. Live-odds EV+ in special/goals markets on an unused match
+  const liveSpecialEv = [...unusedLiveForC]
     .filter((s) => isSpecialValueMarket(s) && s.isValueBet)
     .sort((a, b) => b.expectedValue - a.expectedValue);
 
-  // 2. Live-odds strong candidate in special/goals markets (BTTS, Over 2.5, Corners, Cards)
-  const liveSpecialStrong = [...liveOddsSelections]
+  // 2. Live-odds strong candidate in special/goals markets on an unused match
+  const liveSpecialStrong = [...unusedLiveForC]
     .filter((s) => isSpecialValueMarket(s) && s.odds >= 1.55)
     .sort(
       (a, b) =>
@@ -538,8 +771,8 @@ export function generateDailyTickets(
         (a.estimatedProb * 0.7 + a.expectedValue * 1.3 + priorityScoreBonus(a))
     );
 
-  // 3. Statistical Special Estimate (Corners +8.5, Cards +3.5/+4.5, Shots on Target +7.5/+8.5, BTTS)
-  const projectedSpecialStrong = [...allSelections]
+  // 3. Statistical Special Estimate on an unused football match
+  const projectedSpecialStrong = [...unusedAllForC]
     .filter(
       (s) =>
         s.sport === "football" &&
@@ -552,26 +785,24 @@ export function generateDailyTickets(
     )
     .sort((a, b) => b.estimatedProb - a.estimatedProb);
 
-  // 4. General EV+ or best remaining pick
-  const generalFallback = [...basePool]
+  // 4. General EV+ or best remaining pick on an unused match
+  const generalFallback = [...unusedBaseForC]
     .filter((s) => s.odds >= 1.65)
     .sort((a, b) => b.expectedValue - a.expectedValue || b.estimatedProb - a.estimatedProb);
 
   const valuePick =
-    liveSpecialEv.find((s) => !usedInSafe.has(s.selectionId)) ??
     liveSpecialEv[0] ??
-    liveSpecialStrong.find((s) => !usedInSafe.has(s.selectionId)) ??
     liveSpecialStrong[0] ??
     projectedSpecialStrong[0] ??
-    generalFallback.find((s) => !usedInSafe.has(s.selectionId)) ??
     generalFallback[0] ??
-    basePool[0];
+    unusedBaseForC[0];
 
   if (valuePick) {
-    const isFallbackC = !valuePick.isValueBet;
+    const cleanValuePick: EvaluatedSelection = { ...valuePick, isRepeatedBanker: false };
+    const isFallbackC = !cleanValuePick.isValueBet;
     const kellyValue = computeFractionalKelly(
-      valuePick.estimatedProb,
-      valuePick.odds,
+      cleanValuePick.estimatedProb,
+      cleanValuePick.odds,
       riskConfig.kellyMultiplier * 0.7,
       riskConfig.dailyCapPct * 0.22
     );
@@ -582,34 +813,42 @@ export function generateDailyTickets(
         : Math.min(ticketCBudgetMax, balance * riskConfig.baseUnitPct * 0.55);
 
     const stakeC = Math.max(1, roundMoney(targetStakeC));
-    const potentialReturnC = roundMoney(stakeC * valuePick.odds);
+    const potentialReturnC = roundMoney(stakeC * cleanValuePick.odds);
     const netProfitC = roundMoney(potentialReturnC - stakeC);
+
+    usedMatchIdsAcrossTickets.add(cleanValuePick.matchId);
+    usedSelectionIdsAcrossTickets.add(cleanValuePick.selectionId);
+    matchStakeExposure.set(
+      cleanValuePick.matchId,
+      roundMoney((matchStakeExposure.get(cleanValuePick.matchId) ?? 0) + stakeC)
+    );
 
     tickets.push({
       id: "ticket-c-value-high-return",
       code: "C",
       type: "value_high_return",
       title: "Ticket C — Especiales / Valor",
-      subtitle: valuePick.isSpecialEstimate
-        ? `Proyección estadística · Entrar en Betano si paga ≥ ${valuePick.minProfitableOdds.toFixed(2)}`
-        : "Valor matemático en BTTS, Goles +2.5, Córners, Tarjetas o Remates",
-      selections: [valuePick],
-      combinedOdds: valuePick.odds,
+      subtitle: cleanValuePick.isSpecialEstimate
+        ? `Proyección estadística · Entrar en Betano si paga ≥ ${cleanValuePick.minProfitableOdds.toFixed(2)}`
+        : "Valor matemático en partido independiente (BTTS, +2.5, Córners, Tarjetas o Remates)",
+      selections: [cleanValuePick],
+      combinedOdds: cleanValuePick.odds,
       stake: stakeC,
       potentialReturn: potentialReturnC,
       netProfit: netProfitC,
-      confidencePct: valuePick.confidenceScore,
-      expectedValuePct: Math.round(valuePick.expectedValue * 1000) / 10,
-      kellyFractionUsed: balance > 0 ? Math.round((stakeC / balance) * 1000) / 10 : 0,
+      confidencePct: cleanValuePick.confidenceScore,
+      expectedValuePct: Math.round(cleanValuePick.expectedValue * 1000) / 10,
+      kellyFractionUsed:
+        balance > 0 ? Math.round((stakeC / balance) * 1000) / 10 : 0,
       fallbackMode: isFallbackC,
-      tagLabel: valuePick.isSpecialEstimate
+      tagLabel: cleanValuePick.isSpecialEstimate
         ? "Especial · Verificar en Betano"
         : isFallbackC
           ? "Alta Probabilidad"
           : "Value EV+",
-      rationale: valuePick.isSpecialEstimate
-        ? "Proyección Poisson en mercado estadístico especial. Ingresa la cuota real que ves en Betano arriba para recalcular tu ganancia exacta."
-        : "Stake controlado enfocado en mercados de goles y estadísticas donde Betano suele dejar mayor margen de valor que en 1X2.",
+      rationale: cleanValuePick.isSpecialEstimate
+        ? "Proyección Poisson en un partido distinto a los Tickets A y B. Ingresa la cuota real de Betano arriba para recalcular tu ganancia exacta."
+        : "Stake controlado en un encuentro 100% independiente enfocado en mercados de goles y estadísticas con mejor margen de valor.",
     });
   }
 
@@ -646,6 +885,71 @@ export function generateDailyTickets(
     });
   }
 
+  // Final strict audit of cross-ticket match counts and 4% exposure cap
+  const matchTicketCount = new Map<string, number>();
+  const finalMatchExposure = new Map<string, number>();
+
+  tickets.forEach((ticket) => {
+    const seenInTicket = new Set<string>();
+    if (ticket.singleAllocations) {
+      ticket.singleAllocations.forEach((alloc) => {
+        const mId = alloc.selection.matchId;
+        if (!seenInTicket.has(mId)) {
+          seenInTicket.add(mId);
+          matchTicketCount.set(mId, (matchTicketCount.get(mId) ?? 0) + 1);
+        }
+        finalMatchExposure.set(
+          mId,
+          roundMoney((finalMatchExposure.get(mId) ?? 0) + alloc.stake)
+        );
+      });
+    } else {
+      ticket.selections.forEach((sel) => {
+        const mId = sel.matchId;
+        if (!seenInTicket.has(mId)) {
+          seenInTicket.add(mId);
+          matchTicketCount.set(mId, (matchTicketCount.get(mId) ?? 0) + 1);
+        }
+        finalMatchExposure.set(
+          mId,
+          roundMoney((finalMatchExposure.get(mId) ?? 0) + ticket.stake)
+        );
+      });
+    }
+  });
+
+  // Safety trim on Ticket B if rounding pushed repeated match above exact 4% bankroll
+  if (repeatedBankerMatchId) {
+    const combinedExp = finalMatchExposure.get(repeatedBankerMatchId) ?? 0;
+    if (combinedExp > maxRepeatedMatchExposure) {
+      const ticketB = tickets.find((t) => t.code === "B");
+      if (ticketB) {
+        const excess = roundMoney(combinedExp - maxRepeatedMatchExposure);
+        const adjustedStake = roundMoney(Math.max(0.5, ticketB.stake - excess));
+        ticketB.stake = adjustedStake;
+        ticketB.potentialReturn = roundMoney(adjustedStake * ticketB.combinedOdds);
+        ticketB.netProfit = roundMoney(ticketB.potentialReturn - adjustedStake);
+        ticketB.kellyFractionUsed =
+          balance > 0 ? Math.round((adjustedStake / balance) * 1000) / 10 : 0;
+        finalMatchExposure.set(
+          repeatedBankerMatchId,
+          roundMoney(combinedExp - excess)
+        );
+      }
+    }
+  }
+
+  const repeatedMatchIds = Array.from(matchTicketCount.entries())
+    .filter(([, count]) => count > 1)
+    .map(([mId]) => mId);
+
+  const repeatedMatchExposurePct =
+    repeatedMatchIds.length > 0 && balance > 0
+      ? Math.round(
+          ((finalMatchExposure.get(repeatedMatchIds[0]) ?? 0) / balance) * 1000
+        ) / 10
+      : null;
+
   const totalAllocatedStake = roundMoney(tickets.reduce((sum, t) => sum + t.stake, 0));
 
   return {
@@ -656,6 +960,12 @@ export function generateDailyTickets(
     eligibleMatchCount: eligibleMatches.length,
     betanoMatchCount: betanoMatches.length,
     referenceMatchCount: referenceMatches.length,
+    strictNoRepeat,
+    repeatedMatchIds,
+    repeatedMatchCount: repeatedMatchIds.length,
+    repeatedBankerSelectionId:
+      repeatedMatchIds.length > 0 ? repeatedBankerSelectionId : null,
+    repeatedMatchExposurePct,
   };
 }
 

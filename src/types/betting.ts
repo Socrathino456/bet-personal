@@ -171,6 +171,8 @@ export interface EvaluatedSelection extends BetanoOutcome {
   minProfitableOdds: number;
   hasCustomOddsOverride?: boolean;
   oddsMovement?: OddsMovement;
+  /** True when this >=80% low-variance Banker selection is intentionally shared across 2 tickets */
+  isRepeatedBanker?: boolean;
 }
 
 export interface MatchWithAnalysis extends MatchItem {
@@ -283,6 +285,8 @@ export interface BankrollSettings {
   riskProfile: RiskProfile;
   isSimulationMode: boolean;
   includeReferenceOdds: boolean;
+  /** Default true: strictly prevents repeating any matchId across Ticket A, B, and C */
+  noRepeatMatches: boolean;
   stopLossPct: number;
   stopWinPct: number;
   timezone: string;

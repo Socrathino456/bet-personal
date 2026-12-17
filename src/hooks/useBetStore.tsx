@@ -62,6 +62,7 @@ const DEFAULT_SETTINGS: BankrollSettings = {
   riskProfile: "moderado",
   isSimulationMode: true,
   includeReferenceOdds: true,
+  noRepeatMatches: true,
   stopLossPct: RISK_CONFIGS.moderado.defaultStopLossPct,
   stopWinPct: RISK_CONFIGS.moderado.defaultStopWinPct,
   timezone: DEFAULT_TIMEZONE,
@@ -144,6 +145,7 @@ interface BetStoreContextValue {
   updateStopLimits: (stopLossPct: number, stopWinPct: number) => void;
   toggleSimulationMode: (enabled?: boolean) => void;
   toggleIncludeReferenceOdds: (enabled?: boolean) => void;
+  toggleNoRepeatMatches: (enabled?: boolean) => void;
   setAutoRefreshMinutes: (interval: AutoRefreshIntervalMinutes) => void;
   setCustomOdds: (selectionId: string, odds: number | null) => void;
   analyzeMatchOnDemand: (match: MatchWithAnalysis) => Promise<void>;
@@ -180,6 +182,10 @@ function loadPersistedState(): PersistedState {
         includeReferenceOdds:
           typeof parsed.settings?.includeReferenceOdds === "boolean"
             ? parsed.settings.includeReferenceOdds
+            : true,
+        noRepeatMatches:
+          typeof parsed.settings?.noRepeatMatches === "boolean"
+            ? parsed.settings.noRepeatMatches
             : true,
       },
       history: Array.isArray(parsed.history) ? parsed.history : [],
@@ -909,6 +915,23 @@ export function BetStoreProvider({ children }: { children: React.ReactNode }) {
     });
   }, []);
 
+  const toggleNoRepeatMatches = useCallback(
+    (enabled?: boolean) => {
+      setState((prev) => {
+        const next =
+          typeof enabled === "boolean" ? enabled : !prev.settings.noRepeatMatches;
+        return {
+          ...prev,
+          settings: {
+            ...prev.settings,
+            noRepeatMatches: next,
+          },
+        };
+      });
+    },
+    []
+  );
+
   const resetPaperAccount = useCallback(
     (newBalance = 1000) => {
       const clean = Math.max(10, roundMoney(newBalance));
@@ -1224,6 +1247,7 @@ export function BetStoreProvider({ children }: { children: React.ReactNode }) {
       updateStopLimits,
       toggleSimulationMode,
       toggleIncludeReferenceOdds,
+      toggleNoRepeatMatches,
       setAutoRefreshMinutes,
       setCustomOdds,
       analyzeMatchOnDemand,
@@ -1262,6 +1286,7 @@ export function BetStoreProvider({ children }: { children: React.ReactNode }) {
       updateStopLimits,
       toggleSimulationMode,
       toggleIncludeReferenceOdds,
+      toggleNoRepeatMatches,
       setAutoRefreshMinutes,
       setCustomOdds,
       analyzeMatchOnDemand,

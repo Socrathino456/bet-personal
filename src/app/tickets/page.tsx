@@ -39,6 +39,7 @@ export default function TicketsPage() {
     slipSelections,
     customOddsOverrides,
     toggleIncludeReferenceOdds,
+    toggleNoRepeatMatches,
     setCustomOdds,
     recordTicketBet,
     recordCustomBet,
@@ -59,6 +60,7 @@ export default function TicketsPage() {
         dailyStatus.stakedToday,
         {
           includeReferenceOdds: settings.includeReferenceOdds,
+          noRepeatMatches: settings.noRepeatMatches,
           nowMs: nowMs > 0 ? nowMs : undefined,
         }
       ),
@@ -68,6 +70,7 @@ export default function TicketsPage() {
       settings.riskProfile,
       dailyStatus.stakedToday,
       settings.includeReferenceOdds,
+      settings.noRepeatMatches,
       nowMs,
     ]
   );
@@ -148,6 +151,11 @@ export default function TicketsPage() {
       <span className="shrink-0 rounded bg-[#18202C] px-1.5 py-0.5 text-[9px] font-medium text-[#B8C1CF]">
         {getMarketShortBadge(sel.marketType)}
       </span>
+      {sel.isRepeatedBanker && (
+        <span className="shrink-0 rounded bg-amber-500/20 px-1.5 py-0.5 text-[9px] font-bold text-amber-300 ring-1 ring-amber-500/40">
+          Banker ≥80% (Repetida)
+        </span>
+      )}
       {sel.isSpecialEstimate ? (
         <span className="shrink-0 rounded bg-amber-500/16 px-1.5 py-0.5 text-[9px] font-semibold text-amber-300">
           Verificar en Betano
@@ -180,31 +188,59 @@ export default function TicketsPage() {
   return (
     <div className="space-y-4">
       {/* Header */}
-      <section className="flex items-end justify-between">
-        <div>
-          <p className="text-xs font-medium tracking-wide text-[#838D9E] uppercase">
-            Solo pre-partido (&gt;5 min) · {budget.riskConfig.label}
-          </p>
-          <h1 className="mt-0.5 text-xl font-semibold tracking-tight text-[#F3F5F7]">
-            Tickets del Día
-          </h1>
-          {marketData.updatedAt && (
-            <p className="mt-0.5 font-num text-[10.5px] text-[#7E899B]">
-              Act. {formatLocalTime(marketData.updatedAt, settings.timezone)}
-              {marketData.diagnostics.windowExtended24h ? " · Ventana 24h activa" : ""}
+      <section className="space-y-2">
+        <div className="flex items-end justify-between">
+          <div>
+            <p className="text-xs font-medium tracking-wide text-[#838D9E] uppercase">
+              Solo pre-partido (&gt;5 min) · {budget.riskConfig.label}
             </p>
-          )}
+            <h1 className="mt-0.5 text-xl font-semibold tracking-tight text-[#F3F5F7]">
+              Tickets del Día
+            </h1>
+            {marketData.updatedAt && (
+              <p className="mt-0.5 font-num text-[10.5px] text-[#7E899B]">
+                Act. {formatLocalTime(marketData.updatedAt, settings.timezone)}
+                {marketData.diagnostics.windowExtended24h ? " · Ventana 24h activa" : ""}
+              </p>
+            )}
+          </div>
+          <div className="text-right">
+            <span className="block text-[10px] text-[#7E899B]">Tope diario restante</span>
+            <span className="font-num text-sm font-semibold text-emerald-400">
+              {hydrated ? formatMoney(budget.remainingDailyCap, settings.currency) : "—"}
+            </span>
+          </div>
         </div>
-        <div className="text-right">
-          <span className="block text-[10px] text-[#7E899B]">Tope diario restante</span>
-          <span className="font-num text-sm font-semibold text-emerald-400">
-            {hydrated ? formatMoney(budget.remainingDailyCap, settings.currency) : "—"}
-          </span>
-        </div>
+
+        {/* Discreet Diversification Status Badge */}
+        {!marketData.loading && generation.tickets.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            {generation.repeatedMatchCount === 0 ? (
+              <span
+                id="diversification-status-badge"
+                className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 px-2.5 py-0.5 text-[10.5px] font-medium text-emerald-300 ring-1 ring-emerald-500/30"
+              >
+                <Shield className="h-3 w-3 shrink-0" />
+                Tickets independientes · 0 repetidos
+              </span>
+            ) : (
+              <span
+                id="diversification-status-badge"
+                className="inline-flex items-center gap-1 rounded-full bg-amber-500/14 px-2.5 py-0.5 text-[10.5px] font-medium text-amber-300 ring-1 ring-amber-500/35"
+              >
+                <Shield className="h-3 w-3 shrink-0" />
+                1 Banker ≥80% repetida
+                {generation.repeatedMatchExposurePct !== null
+                  ? ` · Exp. ${generation.repeatedMatchExposurePct}% (máx. 4%)`
+                  : ""}
+              </span>
+            )}
+          </div>
+        )}
       </section>
 
-      {/* Odds Source Toggle */}
-      <section className="surface-card rounded-2xl p-3 space-y-2">
+      {/* Odds Source & Strict Diversification Controls */}
+      <section className="surface-card rounded-2xl p-3 space-y-2.5">
         <div className="flex items-center justify-between gap-2">
           <span className="text-[11px] font-medium text-[#9BA4B2]">
             Próximos elegibles ({generation.betanoMatchCount} Betano · {generation.referenceMatchCount} Ref.)
@@ -234,6 +270,39 @@ export default function TicketsPage() {
             }`}
           >
             Solo Betano directo
+          </button>
+        </div>
+
+        {/* Default-ON Strict Match Diversification Toggle */}
+        <div className="flex items-center justify-between gap-3 border-t border-[#1A212C] pt-2.5">
+          <div className="min-w-0">
+            <span className="block text-xs font-semibold text-[#E5E9F0]">
+              No repetir partidos entre tickets
+            </span>
+            <span className="block text-[10.5px] leading-snug text-[#7E899B]">
+              {settings.noRepeatMatches
+                ? "Cada ticket usa partidos 100% independientes (sin correlación)."
+                : "Permite máx. 1 Banker ≥80% de baja varianza (tope 4% bankroll)."}
+            </span>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={settings.noRepeatMatches}
+            id="toggle-no-repeat-matches"
+            onClick={() => toggleNoRepeatMatches()}
+            className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
+              settings.noRepeatMatches
+                ? "bg-emerald-500"
+                : "bg-[#263042]"
+            }`}
+          >
+            <span className="sr-only">No repetir partidos entre tickets</span>
+            <span
+              className={`inline-block h-4 w-4 transform rounded-full bg-[#090B0E] shadow transition-transform ${
+                settings.noRepeatMatches ? "translate-x-6" : "translate-x-1"
+              }`}
+            />
           </button>
         </div>
       </section>
